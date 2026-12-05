@@ -88,6 +88,19 @@ defmodule Alternera.Plugins.JavascriptApiTest do
     {"list gives entries and more",
      ~s|store.put("l", "a", 1)\nstore.put("l", "b", 2)\nconst r = store.list("l", { limit: 1 })\nreturn r.entries.length + " " + r.more|,
      [], {:body, "1 true"}},
+    {"a dry run in an environment's stores writes nothing",
+     ~s|store.put("s", "k", "v")\nreturn String(store.get("s", "k", "none"))|,
+     [context: %{dry_run?: true, store_tenant: "javascript-api-test@env-staging"}],
+     {:body, "none"}},
+    {"a dry run of a test run writes to its private store",
+     ~s|store.put("s", "k", "v")\nreturn String(store.get("s", "k", "none"))|,
+     [
+       context: %{
+         dry_run?: true,
+         store_tenant: "javascript-api-test@env-private",
+         store_private?: true
+       }
+     ], {:body, "v"}},
     {"get gives the default for a miss", ~s|return store.get("s", "missing", "dflt")|, [],
      {:body, "dflt"}},
 
