@@ -133,6 +133,10 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
 
         {^port, {:exit_status, status}} ->
           {:error, "the host exited with status #{status}"}
+
+        # Only for an owner that traps exits (the pool's starter).
+        {:EXIT, ^port, reason} ->
+          {:error, "the host's port closed (#{inspect(reason)})"}
       after
         timeout -> {:no_answer, "the host did not answer a load within #{timeout} ms"}
       end

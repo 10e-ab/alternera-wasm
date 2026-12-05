@@ -86,6 +86,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   @protocol Protocol.version()
   @tick_ms 10_000
   @hello_timeout_ms 10_000
+  # The probe's own bound: the hello's, and room to start and close.
+  @probe_timeout_ms @hello_timeout_ms + 5_000
   @backoff_min_ms 100
   @backoff_max_ms 30_000
   @max_failures 5
@@ -558,7 +560,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   end
 
   @doc """
-  Starts one host process in the calling process, checks its hello (the
+  Starts one host process in a process of its own, checks its hello (the
   binary is there, runs, and speaks this node's protocol) and closes it:
   `:ok`, or why not, in words that name the path. `Runtime.resolve/0`
   asks before it chooses the port runtime, so a binary of an older
@@ -566,6 +568,40 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   """
   @spec probe() :: :ok | {:error, String.t()}
   def probe do
+    # In a process of its own that traps exits: the port is linked to the
+    # process that opens it, and a host that closes its stdin before the
+    # hello is written ends the port with `:epipe`, an exit signal that
+    # would kill the caller (`Runtime.resolve/0` at boot) instead of
+    # answering why. Trapped, it is a message `open/1` reads, so the host
+    # is still killed.
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.flag(:trap_exit, true)
+        exit({:probe, probe_here()})
+      end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, {:probe, result}} ->
+        result
+
+      {:DOWN, ^ref, :process, ^pid, reason} ->
+        Logger.error("The WebAssembly host program probe crashed: #{inspect(reason)}")
+
+        {:error,
+         "the WebAssembly host program #{Binary.path()} cannot serve: " <>
+           "the probe ended with #{inspect(reason)}"}
+    after
+      @probe_timeout_ms ->
+        Process.demonitor(ref, [:flush])
+        Process.exit(pid, :kill)
+
+        {:error,
+         "the WebAssembly host program #{Binary.path()} cannot serve: " <>
+           "the probe did not end in #{@probe_timeout_ms} ms"}
+    end
+  end
+
+  defp probe_here do
     case open([]) do
       {:ok, port, os_pid} ->
         catch_close(port)
@@ -577,18 +613,30 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
     end
   end
 
+  # Traps exits for the reason `probe/0` does: an `:epipe` from the port
+  # is then a message `open/1` reads, and the host it started is killed.
   defp starter(pool, preloads) do
+    Process.flag(:trap_exit, true)
     started = now()
 
     case open(preloads) do
       {:ok, port, os_pid} ->
-        Port.connect(port, pool)
-        Process.unlink(port)
-        send(pool, {:started, port, os_pid, now() - started})
+        hand_over(pool, port, os_pid, now() - started)
 
       {:error, reason} ->
         send(pool, {:start_failed, reason})
     end
+  end
+
+  # A pool that went while the host started cannot take the port.
+  defp hand_over(pool, port, os_pid, elapsed_ms) do
+    Port.connect(port, pool)
+    Process.unlink(port)
+    send(pool, {:started, port, os_pid, elapsed_ms})
+  rescue
+    ArgumentError ->
+      Compiler.kill(os_pid)
+      catch_close(port)
   end
 
   defp open(preloads) do
@@ -645,6 +693,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
       receive do
         {^port, {:exit_status, status}} ->
           {:error, "the host exited with status #{status} before its hello"}
+
+        {:EXIT, ^port, reason} ->
+          {:error, "the host closed its input before its hello (#{inspect(reason)})"}
       after
         0 -> {:error, "the host exited before its hello"}
       end
@@ -667,6 +718,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
 
       {^port, {:exit_status, status}} ->
         {:error, "the host exited with status #{status} before its hello"}
+
+      {:EXIT, ^port, reason} ->
+        {:error, "the host closed its input before its hello (#{inspect(reason)})"}
     after
       @hello_timeout_ms -> {:error, "the host did not answer hello in #{@hello_timeout_ms} ms"}
     end

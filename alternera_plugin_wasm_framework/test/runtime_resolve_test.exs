@@ -101,6 +101,18 @@ defmodule Alternera.PluginWasmFramework.RuntimeResolveTest do
     assert log =~ "cannot serve"
   end
 
+  test "a host program that exits before its hello never takes the caller down" do
+    # `true` exits at once, and the hello write races its exit: when the
+    # write loses, the port exits with `:epipe`, an exit signal that once
+    # killed the caller (seen on Linux CI). Repeated so the race shows.
+    System.put_env("ALTERNERA_WASM_HOST_PATH", System.find_executable("true"))
+
+    for _try <- 1..200 do
+      assert {:error, reason} = Runtime.Port.Pool.probe()
+      assert reason =~ "cannot serve"
+    end
+  end
+
   test "the port runtime asked for with a host program that does not serve raises" do
     System.put_env("ALTERNERA_WASM_HOST_PATH", System.find_executable("true"))
     System.put_env("ALTERNERA_WASM_RUNTIME", "port")
