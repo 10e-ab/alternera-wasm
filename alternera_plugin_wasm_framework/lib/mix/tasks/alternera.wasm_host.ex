@@ -89,7 +89,18 @@ defmodule Mix.Tasks.Alternera.WasmHost do
     {:ok, _apps} = Application.ensure_all_started([:inets, :ssl])
 
     request = {String.to_charlist(url), []}
-    http = [ssl: [verify: :verify_peer, cacerts: :public_key.cacerts_get()]]
+    # The release download redirects to a host whose certificate is a
+    # wildcard (*.githubusercontent.com), which the default host check
+    # refuses: the HTTPS match function accepts it.
+    http = [
+      ssl: [
+        verify: :verify_peer,
+        cacerts: :public_key.cacerts_get(),
+        customize_hostname_check: [
+          match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+        ]
+      ]
+    ]
 
     case :httpc.request(:get, request, http, body_format: :binary) do
       {:ok, {{_v, 200, _r}, _headers, body}} ->
