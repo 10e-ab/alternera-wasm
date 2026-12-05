@@ -4,5 +4,9 @@
 %% {{PackageVersion, Target}, Sha256Hex}, for example
 %% {{"0.9.0", "x86_64-unknown-linux-gnu"}, "3a7b...e9"}.
 %% Written from a release's SHA256SUMS by scripts/host_checksums.sh before
-%% the package is published (CONTRIBUTING.md). None yet: until the first
-%% release, build with `mix alternera.wasm_host` instead.
+%% the package is published (CONTRIBUTING.md). A version or target with no
+%% entry is built with `mix alternera.wasm_host` instead.
+{{"0.9.1", "aarch64-apple-darwin"}, "1cb135317b5ceb19ec6de3703b248d77b309b7290e196cd07be0f499c2a0cb31"}.
+{{"0.9.1", "aarch64-unknown-linux-gnu"}, "da137b0e592786e329edfd838f92e834001d72fcfc0583e0991233258881a2b3"}.
+{{"0.9.1", "x86_64-apple-darwin"}, "170a00e57f9e8e41d1a149cc6f58dfa2eef049c68fa3a9fc38a9a262cace6677"}.
+{{"0.9.1", "x86_64-unknown-linux-gnu"}, "1ea7db8e7ec07cc3b220bb0f1896efc12d8b2b5af80f10a53c323bd376de8d3e"}.
