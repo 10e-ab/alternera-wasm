@@ -16,11 +16,15 @@ defmodule Mix.Tasks.Alternera.WasmHost do
   needs a Rust toolchain.
 
   **Fetch** downloads `alternera_wasm_host-<version>-<target>.tar.gz`
-  from `ALTERNERA_WASM_HOST_URL` (the base of the package's releases) and
-  checks it against `priv/native/checksums.term`, the SHA-256 per target
-  for the package's version; a target with no entry there is refused, so
-  nothing unverified is put in place. The package has no releases of its
-  own yet, so the file lists none and building is the way today.
+  from the package's GitHub release,
+  `https://github.com/10e-ab/alternera-wasm/releases/download/v<version>`,
+  or from `ALTERNERA_WASM_HOST_URL` when it names another base (a mirror),
+  and checks it against `priv/native/checksums.term`, the SHA-256 per
+  target for the package's version; a target with no entry there is
+  refused, so nothing unverified is put in place. A release carries
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `aarch64-apple-darwin` and `x86_64-apple-darwin`; any other machine
+  builds.
 
   A node on `Runtime.Wasmex` needs neither.
   """
@@ -30,6 +34,7 @@ defmodule Mix.Tasks.Alternera.WasmHost do
   alias Alternera.PluginWasmFramework.Runtime.Port.Binary
 
   @root Path.expand("../../..", __DIR__)
+  @releases "https://github.com/10e-ab/alternera-wasm/releases/download"
 
   @impl Mix.Task
   def run(args) do
@@ -72,7 +77,7 @@ defmodule Mix.Tasks.Alternera.WasmHost do
   defp fetch do
     version = package_version()
     target = Binary.target()
-    base = System.get_env("ALTERNERA_WASM_HOST_URL") || Mix.raise("set ALTERNERA_WASM_HOST_URL")
+    base = System.get_env("ALTERNERA_WASM_HOST_URL") || "#{@releases}/v#{version}"
     sums = checksums()
 
     expected =
@@ -116,9 +121,12 @@ defmodule Mix.Tasks.Alternera.WasmHost do
       {:ok, terms} ->
         Map.new(terms, fn
           {{version, target}, sum}
-          when is_binary(version) and is_binary(target) and is_binary(sum) ->
+          when (is_list(version) or is_binary(version)) and
+                 (is_list(target) or is_binary(target)) and
+                 (is_list(sum) or is_binary(sum)) ->
+            # A double-quoted string in a consulted file is a charlist.
             # Compared with lowercase hex, however the file writes it.
-            {{version, target}, String.downcase(sum)}
+            {{to_string(version), to_string(target)}, String.downcase(to_string(sum))}
 
           other ->
             Mix.raise("#{path} holds #{inspect(other)}, not {{version, target}, sha256}")

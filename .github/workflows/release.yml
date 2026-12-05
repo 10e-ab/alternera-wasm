@@ -1,0 +1,92 @@
+name: Release
+
+# A tag v<version> builds the WebAssembly host program, alternera_wasm_host,
+# for the four targets `mix alternera.wasm_host --fetch` knows, and puts the
+# archives and their SHA256SUMS on a draft GitHub release, for a maintainer
+# to check and publish. The sums then go into the framework's
+# priv/native/checksums.term before the packages go to Hex (CONTRIBUTING.md).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host program for ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Built on the oldest supported Ubuntu, so the binary needs no newer
+          # glibc (2.35) than the systems it runs on.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15
+    env:
+      HOST_DIR: alternera_plugin_wasm_framework/native/alternera_wasm_host
+    steps:
+    - uses: actions/checkout@v5
+    # The tag names the framework's version, the one the archive is named by
+    # and `--fetch` looks for.
+    - name: Version
+      id: version
+      run: |
+        version="${GITHUB_REF_NAME#v}"
+        package=$(sed -n 's/^  @version "\(.*\)"$/\1/p' alternera_plugin_wasm_framework/mix.exs)
+        if [ "$version" != "$package" ]; then
+          echo "tag $GITHUB_REF_NAME is not the framework's version $package" >&2
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - name: Toolchain
+      working-directory: ${{ env.HOST_DIR }}
+      run: |
+        pin=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+        rustup toolchain install "$pin" --profile minimal --target ${{ matrix.target }} --no-self-update
+    - name: Build
+      working-directory: ${{ env.HOST_DIR }}
+      run: cargo build --release --locked --target ${{ matrix.target }}
+    # The archive holds the binary alone, at its root, which is where
+    # `--fetch` looks for it.
+    - name: Archive
+      run: |
+        archive="alternera_wasm_host-${{ steps.version.outputs.version }}-${{ matrix.target }}.tar.gz"
+        tar -czf "$archive" -C "$HOST_DIR/target/${{ matrix.target }}/release" alternera_wasm_host
+        echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.ARCHIVE }}
+        path: ${{ env.ARCHIVE }}
+        if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: host
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        path: dist
+        merge-multiple: true
+    - name: Checksums
+      working-directory: dist
+      run: sha256sum alternera_wasm_host-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+    - name: Create the draft
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: >-
+        gh release create "$GITHUB_REF_NAME" dist/*
+        --repo "$GITHUB_REPOSITORY" --draft --verify-tag
+        --title "$GITHUB_REF_NAME"
+        --notes "The WebAssembly host program for $GITHUB_REF_NAME; SHA256SUMS lists each archive's SHA-256."

@@ -59,6 +59,17 @@ they describe updates them in the same commit. Render check:
 asciidoctor -o /dev/null --failure-level=WARN docs/internals.adoc
 ```
 
+## Releasing
+
+1. Run Alternera's tests against `main` here (above).
+2. Bump `@version` in the four `mix.exs` files and push the tag
+   `v<version>`. The release workflow builds the host program for the four
+   targets and makes a draft release with the archives and `SHA256SUMS`.
+3. `scripts/host_checksums.sh <version>` writes the sums into the
+   framework's `priv/native/checksums.term`; commit it to `main`.
+4. Publish the draft release, then the packages (below).
+5. In Alternera, change the requirement in `wasm/1`.
+
 ## Publishing
 
 A Hex package can depend only on Hex packages, so a published package names

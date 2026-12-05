@@ -29,8 +29,16 @@ mix alternera.wasm_host
 ```
 
 builds the host program from the package's crate (it needs Rust; the crate
-pins its toolchain), and `mix alternera.wasm_host --check` says whether one
-is in place.
+pins its toolchain).
+
+```bash
+mix alternera.wasm_host --fetch
+```
+
+downloads it instead, from this repository's release of the package's
+version, for Linux (x86_64, arm64, glibc 2.35 or newer) and macOS (Apple
+silicon, Intel), and checks it against the SHA-256 the package carries.
+`mix alternera.wasm_host --check` says whether one is in place.
 
 ## Licence
 

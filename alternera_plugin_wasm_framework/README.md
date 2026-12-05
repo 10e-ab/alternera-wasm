@@ -14,8 +14,9 @@ nothing of the proxy.
   runtime behaviour and its two implementations, a fresh instance per
   call: pooled OS processes of the host program in
   `native/alternera_wasm_host/` (Rust, Wasmtime; the default), which `mix
-  alternera.wasm_host` builds into `priv/native/<target>/` (the proxy's
-  images build it in a stage of their own: `docs/internals.adoc`), or
+  alternera.wasm_host` builds into `priv/native/<target>/` and `mix
+  alternera.wasm_host --fetch` downloads there from the package's release,
+  checked against `priv/native/checksums.term` (`docs/internals.adoc`), or
   wasmex inside the node. `ALTERNERA_WASM_RUNTIME=port` or `=wasmex`
   picks one; unset, a node without the host program falls back to wasmex
   with a warning (`Runtime.resolve/0`);

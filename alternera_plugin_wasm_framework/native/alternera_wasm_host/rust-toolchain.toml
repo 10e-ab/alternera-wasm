@@ -1,9 +1,8 @@
 # The host program's toolchain. rustup reads it wherever cargo runs in this
-# directory: `mix alternera.wasm_host`, CI's wasm-host job (which installs
-# this channel by name) and the images' wasm-host stage. The proxy's
-# `Dockerfile` and `Dockerfile.dev` repeat the version as RUST_VERSION, their
-# `rust:` base tag, and fail the build when it differs from this one, so a
-# bump changes all three.
+# directory: `mix alternera.wasm_host` and the CI and release workflows
+# (which install this channel by name). Alternera's `Dockerfile` and
+# `Dockerfile.dev`, while they build the host themselves, repeat the version
+# as RUST_VERSION and fail the build when it differs from this one.
 [toolchain]
 channel = "1.100.0"
 profile = "minimal"
