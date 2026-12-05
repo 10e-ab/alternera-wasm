@@ -1,0 +1,72 @@
+# Contributing
+
+## Running the tests
+
+Each package is a Mix project of its own, with its own tests. Inside this
+repository a package names its siblings by path, so they change together.
+
+```bash
+cd alternera_plugin_wasm_framework && mix deps.get && mix test
+```
+
+The tests run on the port runtime when the host program is built
+(`mix alternera.wasm_host` in the framework) and on wasmex when it is not;
+`ALTERNERA_WASM_RUNTIME=port` or `=wasmex` names one. CI runs both.
+
+## Toolchains
+
+Nothing here needs a WebAssembly toolchain to build or test: every module is
+committed with its SHA-256. Rebuilding one does:
+
+- the host program: Rust 1.100.0 (`rust-toolchain.toml` in its crate);
+- the example modules (`alternera_plugin_wasm_module/guest/*/build.sh`) and
+  the test module (`alternera_plugin_wasm_module/test/guest/params/build.sh`):
+  Rust 1.100.0 with the `wasm32-wasip1` target. Their builds are
+  byte-identical on any machine, and CI rebuilds them and compares;
+- the JavaScript and Lua 5.4 modules and the framework's C test guest:
+  wasi-sdk 34.0, and Wizer 10.0.0 for JavaScript (each `build.sh` says).
+
+After a `Cargo.lock` change, run `scripts/rust_third_party_notices.py` and
+commit the regenerated `THIRD_PARTY_NOTICES.txt` files; CI runs it with
+`--check`.
+
+## Changing these packages with the proxy
+
+A change here often goes with a change to Alternera. Alternera names these
+packages by release, and takes them from a checkout of this repository
+instead when `ALTERNERA_WASM_PATH` holds its absolute path. From Alternera's
+checkout:
+
+```bash
+export ALTERNERA_WASM_PATH=/path/to/alternera-wasm
+```
+
+```bash
+mix deps.get && mix test
+```
+
+The tests that run these steps through real pipelines (Lua 5.4 against
+Script, uploads, export and import, the load profiles) are in Alternera's
+repository: run its suite against a change here before tagging a release.
+
+The internals chapters (`*/docs/internals.adoc`, collected in
+`docs/internals.adoc`) describe what the code does: a change to a mechanism
+they describe updates them in the same commit. Render check:
+
+```bash
+asciidoctor -o /dev/null --failure-level=WARN docs/internals.adoc
+```
+
+## Publishing
+
+A Hex package can depend only on Hex packages, so a published package names
+its siblings by version: `ALTERNERA_WASM_PUBLISH=1` switches the path
+dependencies to `~> <version>`. The framework goes first:
+
+1. `alternera_plugin_wasm_framework`
+2. `alternera_plugin_javascript`, `alternera_plugin_lua54`,
+   `alternera_plugin_wasm_module`
+
+```bash
+cd alternera_plugin_wasm_framework && ALTERNERA_WASM_PUBLISH=1 mix hex.publish
+```

@@ -1,0 +1,23 @@
+= Alternera WebAssembly Plugins Internals
+:doctype: book
+:toc: left
+:toclevels: 3
+:sectanchors:
+:sectlinks:
+:icons: font
+:source-highlighter: rouge
+:experimental:
+
+How the WebAssembly framework and the three plugins on it are built. Each
+chapter is the `docs/internals.adoc` next to its package's code. The plugin
+contract they keep, and how the proxy registers plugins and calls them, are
+described in Alternera's own internals guide and plugins book
+(https://github.com/10e-ab/alternera, `docs/internals/`).
+
+include::../alternera_plugin_wasm_framework/docs/internals.adoc[]
+
+include::../alternera_plugin_javascript/docs/internals.adoc[]
+
+include::../alternera_plugin_lua54/docs/internals.adoc[]
+
+include::../alternera_plugin_wasm_module/docs/internals.adoc[]

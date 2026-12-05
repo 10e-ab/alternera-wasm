@@ -1,0 +1,12 @@
+# Each package is a Mix project of its own.
+/*/_build/
+/*/deps/
+/*/doc/
+/*/mix.lock
+/*/*.ez
+/*/erl_crash.dump
+/*/tmp/
+/*/*.tar
+# Cargo's build output, wherever a crate is.
+target/
+.DS_Store

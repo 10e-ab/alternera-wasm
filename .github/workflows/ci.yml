@@ -1,0 +1,190 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MIX_ENV: test
+  # Schedulers otherwise busy-wait between tests, as in Alternera's CI.
+  ELIXIR_ERL_OPTIONS: "+sbwt none +sbwtdcpu none +sbwtdio none"
+  OTP_VERSION: "29.1.2"
+  ELIXIR_VERSION: "1.20.4-otp-29"
+
+jobs:
+  # The port runtime's host program, for the package tests below. The target
+  # directory is cached by the lock file: a Wasmtime build from nothing takes
+  # minutes, an unchanged one seconds.
+  host:
+    name: Host program
+    runs-on: ubuntu-latest
+    env:
+      HOST_DIR: alternera_plugin_wasm_framework/native/alternera_wasm_host
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          ~/.rustup/toolchains
+          ${{ env.HOST_DIR }}/target
+        key: wasm-host-${{ runner.os }}-${{ hashFiles('alternera_plugin_wasm_framework/native/alternera_wasm_host/Cargo.lock', 'alternera_plugin_wasm_framework/native/alternera_wasm_host/rust-toolchain.toml') }}
+        restore-keys: |
+          wasm-host-${{ runner.os }}-
+    # The crate's toolchain pin, installed by name rather than left to
+    # rustup's auto-install, which some rustup versions turn off.
+    - name: Toolchain
+      working-directory: ${{ env.HOST_DIR }}
+      run: |
+        pin=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+        rustup toolchain install "$pin" --profile minimal --no-self-update
+    - name: Build
+      working-directory: ${{ env.HOST_DIR }}
+      run: cargo build --release --locked
+    - uses: actions/upload-artifact@v4
+      with:
+        name: alternera-wasm-host
+        path: ${{ env.HOST_DIR }}/target/release/alternera_wasm_host
+        retention-days: 1
+
+  # The Rust guest modules are committed, and their builds are
+  # byte-identical on any machine: rebuilt here, they must not change. The
+  # crates compiled into them and into the host program are listed with
+  # their licence texts in the THIRD_PARTY_NOTICES.txt the packages ship; a
+  # lock change that leaves those stale fails here too.
+  guests:
+    name: Guest modules and notices
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          ~/.rustup/toolchains
+        key: wasm-guests-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          wasm-guests-${{ runner.os }}-
+    - name: Toolchain
+      run: |
+        rustup toolchain install 1.100.0 --profile minimal --target wasm32-wasip1 --no-self-update
+        rustup default 1.100.0
+    - name: Rebuild the example and test modules
+      run: |
+        alternera_plugin_wasm_module/guest/json-fields/build.sh
+        alternera_plugin_wasm_module/guest/json-transform/build.sh
+        alternera_plugin_wasm_module/test/guest/params/build.sh
+    - name: The modules are the committed ones
+      run: git diff --exit-code
+    - name: Third-party notices
+      run: scripts/rust_third_party_notices.py --check
+
+  # Each package is a Mix project of its own, tested with the SDK's kit and
+  # no proxy around, on the port runtime with the host program built above
+  # and on wasmex.
+  test:
+    name: ${{ matrix.project }} on ${{ matrix.runtime }}
+    needs: host
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - alternera_plugin_wasm_framework
+          - alternera_plugin_javascript
+          - alternera_plugin_lua54
+          - alternera_plugin_wasm_module
+        runtime: [port, wasmex]
+    env:
+      ALTERNERA_WASM_RUNTIME: ${{ matrix.runtime }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.project }}
+    steps:
+    - uses: actions/checkout@v5
+    - uses: actions/download-artifact@v4
+      if: matrix.runtime == 'port'
+      with:
+        name: alternera-wasm-host
+        path: alternera_plugin_wasm_framework/priv/native/x86_64-unknown-linux-gnu
+    - name: Make the host program executable
+      if: matrix.runtime == 'port'
+      working-directory: .
+      run: chmod 0755 alternera_plugin_wasm_framework/priv/native/x86_64-unknown-linux-gnu/alternera_wasm_host
+    - uses: erlef/setup-beam@v1
+      with:
+        otp-version: ${{ env.OTP_VERSION }}
+        elixir-version: ${{ env.ELIXIR_VERSION }}
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ${{ matrix.project }}/deps
+          ${{ matrix.project }}/_build
+        key: ${{ matrix.project }}-${{ runner.os }}-${{ hashFiles(format('{0}/mix.exs', matrix.project), 'alternera_plugin_wasm_framework/mix.exs') }}
+    - run: mix deps.get
+    - run: mix compile --warnings-as-errors
+    - run: mix format --check-formatted
+    - run: mix test --warnings-as-errors
+
+  # Sobelow over each package: medium threshold, failing on a high finding,
+  # as Alternera's CI kept for them.
+  sobelow:
+    name: Sobelow
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    - uses: erlef/setup-beam@v1
+      with:
+        otp-version: ${{ env.OTP_VERSION }}
+        elixir-version: ${{ env.ELIXIR_VERSION }}
+    - run: mix archive.install hex sobelow --force
+    - name: Scan each package
+      run: |
+        for project in alternera_plugin_wasm_framework alternera_plugin_javascript alternera_plugin_lua54 alternera_plugin_wasm_module; do
+          echo "::group::$project"
+          (cd "$project" && mix sobelow --threshold medium --exit=high --skip -i Config.CSP,Config.HTTPS --compact) || exit 1
+          echo "::endgroup::"
+        done
+
+  # What `mix hex.build` would publish, with the framework named by version
+  # as on Hex: catches missing files or metadata before a release.
+  package:
+    name: Hex packages
+    runs-on: ubuntu-latest
+    env:
+      MIX_ENV: dev
+      ALTERNERA_WASM_PUBLISH: "1"
+    steps:
+    - uses: actions/checkout@v5
+    - uses: erlef/setup-beam@v1
+      with:
+        otp-version: ${{ env.OTP_VERSION }}
+        elixir-version: ${{ env.ELIXIR_VERSION }}
+    - name: Build each package
+      run: |
+        for project in alternera_plugin_wasm_framework alternera_plugin_javascript alternera_plugin_lua54 alternera_plugin_wasm_module; do
+          echo "::group::$project"
+          (cd "$project" && mix hex.build --output /tmp/"$project".tar) || exit 1
+          tar -xOf /tmp/"$project".tar metadata.config | grep -q 'Apache-2.0' || { echo "$project is not Apache-2.0"; exit 1; }
+          for file in LICENSE NOTICE priv/THIRD_PARTY_NOTICES.txt; do
+            [ "$project" = alternera_plugin_wasm_module ] && [ "$file" = priv/THIRD_PARTY_NOTICES.txt ] && file=priv/examples/THIRD_PARTY_NOTICES.txt
+            tar -xOf /tmp/"$project".tar contents.tar.gz | tar -tz | grep -qx "$file" || { echo "$project ships no $file"; exit 1; }
+          done
+          echo "::endgroup::"
+        done
+
+  # The internals chapters render without a warning.
+  docs:
+    name: Internals chapters
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    - run: sudo gem install asciidoctor --no-document
+    - run: asciidoctor -o /dev/null --failure-level=WARN docs/internals.adoc
