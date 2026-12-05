@@ -22,7 +22,9 @@ committed with its SHA-256. Rebuilding one does:
 - the example modules (`alternera_plugin_wasm_module/guest/*/build.sh`) and
   the test module (`alternera_plugin_wasm_module/test/guest/params/build.sh`):
   Rust 1.100.0 with the `wasm32-wasip1` target. Their builds are
-  byte-identical on any machine, and CI rebuilds them and compares;
+  byte-identical on any Apple-silicon Mac (cargo hashes the host's triple
+  into the module's symbols, so another platform builds an equivalent
+  module with other bytes), and CI rebuilds them there and compares;
 - the JavaScript and Lua 5.4 modules and the framework's C test guest:
   wasi-sdk 34.0, and Wizer 10.0.0 for JavaScript (each `build.sh` says).
 

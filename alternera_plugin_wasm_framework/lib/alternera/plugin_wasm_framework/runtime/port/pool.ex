@@ -629,8 +629,28 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   end
 
   defp hello(port) do
-    Port.command(port, Protocol.hello())
+    case send_hello(port) do
+      :ok -> await_hello(port)
+      {:error, _reason} = error -> error
+    end
+  end
 
+  # A program that exits at once (not a host at all) can close the port
+  # before the hello is written, and writing to a closed port raises.
+  defp send_hello(port) do
+    Port.command(port, Protocol.hello())
+    :ok
+  rescue
+    ArgumentError ->
+      receive do
+        {^port, {:exit_status, status}} ->
+          {:error, "the host exited with status #{status} before its hello"}
+      after
+        0 -> {:error, "the host exited before its hello"}
+      end
+  end
+
+  defp await_hello(port) do
     receive do
       {^port, {:data, frame}} ->
         case Protocol.decode_hello(frame) do

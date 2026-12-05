@@ -11,7 +11,9 @@
 # wasm32-wasip1); any other version is refused, so the same sources give
 # the same module. The crates come from Cargo.lock (--locked).
 #
-# Byte-identical builds, on any machine and from any checkout: cargo
+# Byte-identical builds, on any machine of one platform (cargo hashes the
+# host's triple into the symbol names; the committed module is built on
+# Apple-silicon macOS) and from any checkout: cargo
 # derives each local crate's symbol hashes from its absolute path, which
 # reorders the linked module, so the sources are copied to one fixed
 # directory, BUILD_ROOT, and built there; every path left in the module

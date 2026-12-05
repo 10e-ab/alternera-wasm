@@ -54,13 +54,15 @@ jobs:
         retention-days: 1
 
   # The Rust guest modules are committed, and their builds are
-  # byte-identical on any machine: rebuilt here, they must not change. The
+  # byte-identical on any machine of the platform they were built on,
+  # Apple-silicon macOS (cargo hashes the host's triple into the symbol
+  # names, which orders the module): rebuilt here, they must not change. The
   # crates compiled into them and into the host program are listed with
   # their licence texts in the THIRD_PARTY_NOTICES.txt the packages ship; a
   # lock change that leaves those stale fails here too.
   guests:
     name: Guest modules and notices
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
     - uses: actions/checkout@v5
     - uses: actions/cache@v4
