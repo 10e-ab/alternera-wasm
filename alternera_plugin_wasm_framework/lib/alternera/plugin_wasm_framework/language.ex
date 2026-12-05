@@ -299,14 +299,14 @@ defmodule Alternera.PluginWasmFramework.Language do
   def max_source_bytes, do: @max_source_bytes
 
   @doc """
-  Checks a step's settings and prepares them (`Alternera.Plugin.init/1`),
+  Checks a step's settings and prepares them (`c:Alternera.Plugin.init/1`),
   the source compiled by the module's `alternera_check`.
   """
   @spec init(t(), term()) :: {:ok, map()} | {:error, [String.t()]}
   def init(lang, settings), do: init(lang, settings, true)
 
   @doc """
-  Prepares saved settings for a run (`Alternera.Plugin.load/1`) as
+  Prepares saved settings for a run (`c:Alternera.Plugin.load/1`) as
   `init/2` does, without compiling the source again: it was checked when
   it was saved, and a load prepares every step of a tenant's pipelines.
   A source that no longer compiles fails its runs as a `script_error`.
@@ -660,7 +660,7 @@ defmodule Alternera.PluginWasmFramework.Language do
     end
   end
 
-  @doc "The settings schema (`Alternera.Plugin.settings_schema/0`)."
+  @doc "The settings schema (`c:Alternera.Plugin.settings_schema/0`)."
   @spec settings_schema(t()) :: [Alternera.Plugin.schema_field()]
   def settings_schema(%__MODULE__{name: name} = lang) do
     [
@@ -709,7 +709,7 @@ defmodule Alternera.PluginWasmFramework.Language do
   end
 
   @doc """
-  The errors a step may fail with (`Alternera.Plugin.raises/1`): the
+  The errors a step may fail with (`c:Alternera.Plugin.raises/1`): the
   limits', a script error, and `:others`, since the types a script's
   `fail` names cannot be read from a source the proxy does not parse.
   """
@@ -843,7 +843,7 @@ defmodule Alternera.PluginWasmFramework.Language do
   ## The signature
 
   @doc """
-  The step's signature (`Alternera.Plugin.signature/2`). Nothing can
+  The step's signature (`c:Alternera.Plugin.signature/2`). Nothing can
   be read from a source the proxy does not parse, so the step reads the
   whole exchange (`reads_any`: the variables and step outputs as parts),
   may read the tenant's variables by any name and hand on a secret's
@@ -958,7 +958,7 @@ defmodule Alternera.PluginWasmFramework.Language do
   ## A call
 
   @doc """
-  Runs the step once (`Alternera.Plugin.call/3`). `context` may carry
+  Runs the step once (`c:Alternera.Plugin.call/3`). `context` may carry
   `:runtime_limits` (`%{timeout_ms:, memory_bytes:}`) to replace the
   call's limits, for a test.
   """

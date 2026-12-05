@@ -54,8 +54,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   starter that crashes counts as a failed start.
 
   Each process says hello (the protocol version must be
-  `Protocol.version/0`) and loads the shipped modules (`preload/1`) before
-  it serves.
+  `Alternera.PluginWasmFramework.Runtime.Port.Protocol.version/0`) and
+  loads the shipped modules (`preload/1`) before it serves.
 
   The application env keys, with their defaults: `port_min` (the slot
   limit, `Slots.limit/0`), `port_max` (four times `port_min`),

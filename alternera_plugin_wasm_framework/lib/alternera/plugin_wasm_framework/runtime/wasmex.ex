@@ -25,7 +25,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Wasmex do
 
   wasmex delivers each import call to the process that made the instance,
   as `{:invoke_callback, …}`, and takes the answer through
-  `Wasmex.Native.instance_receive_callback_result/3`. The worker reads the
+  `Wasmex.Native.instance_receive_callback_result`. The worker reads the
   call's arguments out of guest memory, relays the request to the calling
   process, which serves it with the call's `host` functions (so a
   `pipeline.call` runs there), and writes the answer back: a buffer from
