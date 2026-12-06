@@ -1,7 +1,7 @@
 defmodule AlterneraPluginJavascript.MixProject do
   use Mix.Project
 
-  @version "0.9.1"
+  @version "0.9.2"
   @source_url "https://github.com/10e-ab/alternera-wasm"
 
   def project do
