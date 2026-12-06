@@ -7,11 +7,8 @@ defmodule Alternera.Plugins.Javascript.Application do
   step that runs it; the application starts regardless, so the rest of the
   proxy does.
 
-  The plugin is experimental, installed only with the proxy's
-  `:experimental_plugins` set, so a node without it does not compile a
-  module no step can use. Where the flag is set later than the package
-  starts (the package's own tests, a test suite that puts it), the module
-  is compiled on the first call instead (`Modules.load/2` compiles once).
+  A failed load is not kept: the first step that runs tries again
+  (`Modules.load/2` compiles once, on whichever call succeeds first).
   """
 
   use Application
@@ -21,10 +18,7 @@ defmodule Alternera.Plugins.Javascript.Application do
 
   @impl true
   def start(_type, _args) do
-    if load_at_start?(), do: Modules.load(Javascript.module_path())
+    Modules.load(Javascript.module_path())
     Supervisor.start_link([], strategy: :one_for_one, name: __MODULE__)
   end
-
-  defp load_at_start?,
-    do: Application.get_env(:alternera, :experimental_plugins, false) == true
 end

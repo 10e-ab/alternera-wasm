@@ -2,7 +2,7 @@
 === WebAssembly module
 
 `Plugins.WasmModule` (`wasm_module`, shown as "WebAssembly module",
-experimental, no feature) is a language step on the framework
+no feature) is a language step on the framework
 (<<wasm-framework>>) whose module the user uploads into the step
 (<<wasm-framework-uploads>>): `language/0` has `step_module?: true`, no
 module path and an empty starter, and every callback is

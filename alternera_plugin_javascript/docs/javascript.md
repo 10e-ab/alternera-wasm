@@ -3,7 +3,7 @@ title: JavaScript
 section: Pipeline plugins
 order: 21
 summary: Run a JavaScript script on the request or response body.
-verified: "0.1.0"
+verified: "0.9.1"
 ---
 
 A **JavaScript** step runs a script written in JavaScript that reads the
@@ -68,7 +68,7 @@ The same globals as a Lua script, as plain objects:
 
 | Global | What it holds |
 |--------|---------------|
-| `req` | The request: `req.headers` (names in lower case), `req.query`, `req.body`, `req.content_type`, and the facts a template reads: `req.path`, `req.method`, `req.request_id`, `req.timestamp`, `req.client_ip`, `req.client_cert`, `req.caller`, `req.path_params`, `req.allowed_methods`. On a response step, the request as it was forwarded, without its body |
+| `req` | The request: `req.headers` (names in lower case), `req.query`, `req.body`, `req.content_type`, and the facts a template reads: `req.path`, `req.method`, `req.request_id`, `req.timestamp`, `req.client_ip`, `req.client_cert`, `req.caller`, `req.path_params`. On a response step, the request as it was forwarded, without its body |
 | `res` | On a response step, the response: `res.headers`, `res.status`, `res.body`, `res.content_type`. `null` on a request step |
 | `vars`, `context`, `steps`, `input` | As in [Script](plugin-script.md#what-a-script-reads) |
 | `err` | In a catch or On error, the error being handled (`err.type`, `err.message`, `err.status`) |
@@ -121,11 +121,11 @@ step's Policy), failing with `timeout`; an endless loop ends there.
 | `store.put(store, key, value, opts)` | `true`; `false` when `{ if_absent: true }` found the key there. `opts.ttl` in seconds |
 | `store.update(store, key, opts)` | The new value; `false` when the key is missing and `create_if_missing` is not set. `opts` as the Store step's (`mode`, `by`, `value`, `initial`) |
 | `store.delete(store, key)` | Whether a key was deleted |
-| `store.list(store, opts)` | `{ entries, more }`: `entries` a list of `{ key, value, age }`, `more` true when more matched than `opts.limit` took; `opts.prefix` |
+| `store.list(store, opts)` | `{ entries, more }`: `entries` a list of `{ key, value, age }`, `more` true when more matched than `opts.limit` took (100 by default, at most 1000); `opts.prefix` |
 | `tenant.var("NAME")`, `tenant.secret("NAME")` | As in [Script](plugin-script.md#what-a-script-reads): a plain variable's value, a secret's reference |
 | `pipeline.call("name", inputs)` | Runs another pipeline of the tenant and returns its result; `req`, `res` and `vars` are then what it left, its body included |
 | `fail(type, message, status)` | Ends the script and fails the step with that error, as a [Fail](plugin-fail.md) step does |
-| `log(...)`, `console.log(...)` | Writes a line to the proxy's log, at most 50 a run |
+| `log(...)`, `console.log/info/warn/error(...)` | Writes a line of at most 1 KiB to the proxy's log, at most 50 a run |
 
 The store functions have the [Store step's](caching-and-store.md)
 semantics. A failure the script does not handle fails the step with its

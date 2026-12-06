@@ -11,9 +11,6 @@ defmodule Alternera.Plugins.Javascript do
   module names the language and its module, `priv/javascript.wasm`, built
   by `guest/build.sh` from `guest/javascript_guest.c` and
   `guest/prelude.js`, which is the script's API (`docs/internals.adoc`).
-
-  Experimental: installed only with `:experimental_plugins` set
-  (`Pipelines.PluginRegistry`) until the runtime binding is chosen.
   """
 
   use Alternera.Plugin,

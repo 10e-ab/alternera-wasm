@@ -10,9 +10,6 @@ defmodule Alternera.Plugins.Lua54 do
   module names the language and its module, `priv/lua54.wasm`, built by
   `guest/build.sh` from `guest/lua54_guest.c` and `guest/prelude.lua`,
   which is the script's API (`docs/internals.adoc`).
-
-  Experimental: installed only with `:experimental_plugins` set
-  (`Pipelines.PluginRegistry`) until the runtime binding is chosen.
   """
 
   use Alternera.Plugin,

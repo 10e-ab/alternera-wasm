@@ -3,7 +3,6 @@
 The JavaScript pipeline step (`Alternera.Plugins.Javascript`, plugin
 id `"javascript"`): a script written as the body of a function, run in a
 fresh WebAssembly instance per call on `alternera_plugin_wasm_framework`.
-Installed only with `:experimental_plugins` set.
 
 - `priv/javascript.wasm`: the built module, committed with its SHA-256
   (`priv/javascript.wasm.sha256`), so nothing here needs a WebAssembly
