@@ -1,7 +1,7 @@
 [[lua54-plugin]]
 === Lua 5.4
 
-`Plugins.Lua54` (`lua54`, experimental, no feature) is a language step
+`Plugins.Lua54` (`lua54`, no feature) is a language step
 on the framework (<<wasm-framework>>), built as JavaScript's is
 (<<javascript-plugin>>): every callback is
 `PluginWasmFramework.Language`'s with the plugin's `language/0`, the
@@ -11,7 +11,7 @@ step just added gets the language's starter through
 (`module_path/0` is the installation's
 `Application.app_dir(:alternera_plugin_lua54, "priv/lua54.wasm")`), with
 `body_factor: 12`, and `Lua54.Application` loads the module when the
-package starts, only with `:alternera, :experimental_plugins` set.
+package starts.
 What is the plugin's own is the module, its API and the editor's
 colouring.
 

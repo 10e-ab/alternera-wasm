@@ -3,7 +3,7 @@ title: WebAssembly module
 section: Pipeline plugins
 order: 22
 summary: Run a compiled WebAssembly module, uploaded into the step, on the request or response body.
-verified: "0.1.0"
+verified: "0.9.1"
 ---
 
 A **WebAssembly module** step runs a module you compiled yourself,
@@ -26,7 +26,7 @@ same module. Add one to a pipeline from [**Pipelines**](app:/pipelines).
 ## Uploading a module
 
 Drop the `.wasm` file on the step, or choose **Pick a module** and pick
-it. The step says **Checking…** while the proxy checks it, and refuses
+it. The step says **Checking** and the file's name while the proxy checks it, and refuses
 it with the reason when:
 
 - uploads are turned off on this node, or the file is larger than the
@@ -34,11 +34,11 @@ it with the reason when:
 - the file is not a WebAssembly module, or is a component rather than a
   core module;
 - it imports anything but the proxy's own functions and those of WASI
-  preview 1, which run with no files, network, clock or environment
-  granted;
+  preview 1, which run with no files, directories, environment or
+  arguments granted;
 - it has a start function: build it as a reactor instead, initialised
   through `_initialize`;
-- it defines more than one memory, a shared or 64-bit memory, or a
+- it defines no memory or more than one, a shared or 64-bit memory, or a
   memory that starts larger than the node's ceiling;
 - it does not export the guest interface (`alternera_abi`,
   `alternera_alloc`, `alternera_run`, `alternera_check` and `memory`);
@@ -63,7 +63,8 @@ digest, never its bytes.
 **Use a stored module** lists the modules the tenant has stored, newest
 first: each one's name, size, digest, what it declares, who uploaded it
 and when, and the pipelines whose steps use it now (or that none does).
-Pick one and the step takes it at once, as if you had uploaded the same
+Choose **Use** on a row and the step takes it at once (the module it
+has now is marked **Current**), as if you had uploaded the same
 file again: nothing is checked or compiled, since it was when it was
 first stored. The name shown is the one the file was first stored
 under; each step may call it as it likes.
@@ -90,7 +91,7 @@ saved, or one whose pipelines were deleted and their history pruned.
 
 ## The configuration
 
-The step's text is the module's configuration: JSON, a list of fields,
+The step's **Configuration text** is the module's configuration: JSON, a list of fields,
 whatever the module reads. The proxy hands it to the module's
 `alternera_check` when you save, and a refusal refuses the save with
 the module's own words. On every run the module reads it again beside
@@ -144,10 +145,10 @@ with `module_not_found`.
 | Error | When |
 | --- | --- |
 | `module_not_found` | The tenant has not stored the step's module. |
-| `module_not_ready` | The module could not be compiled within 30 s. |
+| `module_not_ready` | The module was not compiled within the step's time (at most 30 s); a later request runs it once it is ready. |
 | `not_declared` | The module called a name or an operation its section does not declare. |
 | `not_bound` | The module called a declared name the step does not bind. |
 | `memory_limit` | The module needed more memory than the step allows. |
-| `invalid_body` | The example module was given a body that is not JSON. |
+| `timeout`, `invalid_result`, `body_too_large`, `script_error` | As for a [JavaScript](plugin-javascript.md) step. |
 
 Any other error type is the module's own.

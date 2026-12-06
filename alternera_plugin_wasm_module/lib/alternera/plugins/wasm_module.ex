@@ -19,9 +19,6 @@ defmodule Alternera.Plugins.WasmModule do
   the upload and its checks (`PluginWasmFramework.Upload`) and the editor
   (`PluginWasmFramework.StepEditor`). This module names the plugin and
   reads its guards from the node's config (`upload_settings/0`).
-
-  Experimental: installed only with `:experimental_plugins` set
-  (`Pipelines.PluginRegistry`) until the runtime binding is chosen.
   """
 
   use Alternera.Plugin,

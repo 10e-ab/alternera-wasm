@@ -3,7 +3,7 @@ title: Lua 5.4
 section: Pipeline plugins
 order: 22
 summary: Run a Lua 5.4 script on the request or response body.
-verified: "0.1.0"
+verified: "0.9.1"
 ---
 
 A **Lua 5.4** step runs a script written in Lua 5.4 that reads the
@@ -121,12 +121,13 @@ that.
 Each run may use a bounded amount of memory, set under **Memory limit**:
 
 - **Flat**: a fixed size, 4 MiB by default, enough for a script that
-  decodes and encodes a JSON body up to about 250 KB.
+  decodes and encodes a JSON body up to about 300 KB.
 - **Body ×**: a multiple of the body the step holds, for a step whose
   bodies vary widely in size. It starts at 12 ×, about what a script
   that decodes a JSON body and encodes it again needs.
 
-Body × gives at least 8 MiB. Either way the limit is at most what the
+Body × needs **Full body**: choosing **Head only** sets the limit back
+to Flat 4 MiB. Body × gives at least 8 MiB. Either way the limit is at most what the
 node allows per call (128 MiB unless the operator changed it); the
 editor says which. A run that needs more fails with `memory_limit`,
 naming the setting, even when the script catches the error it gets; on
@@ -152,7 +153,7 @@ accepted and changes nothing.
 `pairs` walks a table's keys in a fixed order, the one Script uses:
 integer keys first in ascending order, then the rest sorted, so a
 decoded object's keys come out sorted, not in their order in the text;
-`json.encode` keeps that order.
+`json.encode` still writes them in the text's order.
 
 ## Functions
 
@@ -160,9 +161,9 @@ decoded object's keys come out sorted, not in their order in the text;
 |----------|--------------|
 | `store.get(store, key, fallback)` | The value, or `fallback` (`nil` without one) when missing |
 | `store.put(store, key, value, opts)` | `true`; `false, "store_key_exists"` when `obj("if_absent", true)` found the key there. `ttl` in seconds |
-| `store.update(store, key, opts)` | The new value; `false` and a reason when the key is missing and `create_if_missing` is not set. `opts` as the Store step's (`mode`, `by`, `value`, `initial`) |
+| `store.update(store, key, opts)` | The new value; `false, "store_key_not_found"` when the key is missing and `create_if_missing` is not set. `opts` as the Store step's (`mode`, `by`, `value`, `initial`) |
 | `store.delete(store, key)` | Whether a key was deleted |
-| `store.list(store, opts)` | `entries, more`: `entries` an array of `{key, value, age}`, `more` true when more matched than `limit` took; `prefix` |
+| `store.list(store, opts)` | `entries, more`: `entries` an array of `{key, value, age}`, `more` true when more matched than `limit` took (100 by default, at most 1000); `prefix` |
 | `tenant.var("NAME")`, `tenant.secret("NAME")` | As in [Script](plugin-script.md#what-a-script-reads): a plain variable's value, a secret's reference |
 | `pipeline.call("name", inputs)` | Runs another pipeline of the tenant and returns its result; `req`, `res` and `vars` are then what it left, its body included |
 | `fail(type, message, status)` | Ends the script and fails the step with that error, as a [Fail](plugin-fail.md) step does |

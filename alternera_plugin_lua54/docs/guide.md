@@ -19,7 +19,7 @@ stream).
 
 "reads_body" (default true) holds the body; false runs on the head and
 req.body/res.body are nil. "memory_limit" is {"mode": "flat", "mib": 4}
-(the default, a JSON body up to about 250 KB) or {"mode": "body",
+(the default, a JSON body up to about 300 KB) or {"mode": "body",
 "factor": 12} for larger or varying bodies. A syntax error refuses the
 save with its line. Prefer script unless the user asks for Lua 5.4 or
 needs goto or Lua 5.4's number text: script streams large arrays, has
