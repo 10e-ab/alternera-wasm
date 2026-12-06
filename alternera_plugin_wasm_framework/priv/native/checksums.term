@@ -10,3 +10,7 @@
 {{"0.9.1", "aarch64-unknown-linux-gnu"}, "da137b0e592786e329edfd838f92e834001d72fcfc0583e0991233258881a2b3"}.
 {{"0.9.1", "x86_64-apple-darwin"}, "170a00e57f9e8e41d1a149cc6f58dfa2eef049c68fa3a9fc38a9a262cace6677"}.
 {{"0.9.1", "x86_64-unknown-linux-gnu"}, "1ea7db8e7ec07cc3b220bb0f1896efc12d8b2b5af80f10a53c323bd376de8d3e"}.
+{{"0.9.2", "aarch64-apple-darwin"}, "da0bcb2266f10bdf3cb6ff9a809adb9a5cde87507b78b2ae395584a5800f1b3e"}.
+{{"0.9.2", "aarch64-unknown-linux-gnu"}, "3af46914e5b93d5674d876c2983ae28da6840572395560687a523cb1efe70bf1"}.
+{{"0.9.2", "x86_64-apple-darwin"}, "0baa577ee835ac1b011b12a0454a62c4fa1bff3e93f3a1074866ffe5c312f59d"}.
+{{"0.9.2", "x86_64-unknown-linux-gnu"}, "afb405e89b32962ffdddf6c70ee778bfa8e9793ad440e3529ab5ff47be849939"}.
