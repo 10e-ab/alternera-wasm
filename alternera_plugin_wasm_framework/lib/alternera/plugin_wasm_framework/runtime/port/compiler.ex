@@ -59,7 +59,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
   def compile(wasm, digest) do
     with :ok <- Binary.available(),
          {:ok, print} <- Binary.fingerprint(),
-         {:ok, dir} <- dir() do
+         {:ok, dir} <- dir(),
+         {:ok, dir} <- present(dir) do
       # A file of its own per compile: whoever prepared it may discard it
       # (`Runtime.Port.discard/1`) without touching another's, a shipped
       # module's included when an upload has the same bytes.
@@ -68,15 +69,15 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
       input = Path.join(dir, "#{digest}-#{unique}.wasm")
 
       try do
-        File.write!(input, wasm)
+        with :ok <- write_input(input, wasm) do
+          case run(input, out, digest) do
+            {:ok, compiled} ->
+              {:ok, compiled}
 
-        case run(input, out, digest) do
-          {:ok, compiled} ->
-            {:ok, compiled}
-
-          {:error, _reason} = error ->
-            _ = File.rm(out)
-            error
+            {:error, _reason} = error ->
+              _ = File.rm(out)
+              error
+          end
         end
       after
         _ = File.rm(input)
@@ -84,7 +85,63 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
     end
   end
 
+  # A cache directory removed from under the node (a cleaner of the
+  # temporary directory) is made again before the compile writes into it;
+  # a write that fails all the same is the compile's error, never a crash
+  # of its caller.
+  defp present(dir), do: if(File.dir?(dir), do: {:ok, dir}, else: renew_dir(dir))
+
+  defp write_input(input, wasm) do
+    case File.write(input, wasm) do
+      :ok -> :ok
+      {:error, reason} -> write_failed(input, reason)
+    end
+  end
+
+  defp write_failed(input, reason) do
+    Logger.error("The WebAssembly cache could not take #{input}: #{:file.format_error(reason)}")
+
+    {:error, "the module does not compile"}
+  end
+
+  # The cache directory `gone` is gone: a fresh one replaces it, under the
+  # same lock `dir/0` takes; a caller that finds it already replaced uses
+  # the new one.
+  defp renew_dir(gone) do
+    :global.trans(
+      {@dir_key, self()},
+      fn ->
+        case :persistent_term.get(@dir_key, nil) do
+          ^gone ->
+            Logger.warning("The WebAssembly cache #{gone} is gone; making a new one")
+            :persistent_term.erase(@dir_key)
+            make_dir()
+
+          dir ->
+            {:ok, dir}
+        end
+      end,
+      [node()]
+    )
+  end
+
   defp run(input, out, digest) do
+    case open_compile(input, out) do
+      {:ok, port, os_pid} ->
+        await_compile(port, os_pid, out, digest)
+
+      {:error, reason} ->
+        Logger.error(
+          "The WebAssembly host's compile of #{short(digest)} did not start: #{reason}"
+        )
+
+        {:error, "the module does not compile"}
+    end
+  end
+
+  # The binary may go between the check and the start, and the process may
+  # exit before it is asked for its pid.
+  defp open_compile(input, out) do
     port =
       Port.open({:spawn_executable, Binary.path()}, [
         :binary,
@@ -95,7 +152,15 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
         args: ["compile", input, out | Binary.args()]
       ])
 
-    {:os_pid, os_pid} = Port.info(port, :os_pid)
+    case Port.info(port, :os_pid) do
+      {:os_pid, os_pid} -> {:ok, port, os_pid}
+      nil -> {:error, "the host exited as it started"}
+    end
+  rescue
+    error in [ArgumentError, ErlangError] -> {:error, Exception.message(error)}
+  end
+
+  defp await_compile(port, os_pid, out, digest) do
     deadline = System.monotonic_time(:millisecond) + compile_timeout_ms()
 
     case collect(port, deadline, []) do

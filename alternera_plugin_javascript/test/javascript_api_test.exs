@@ -44,6 +44,15 @@ defmodule Alternera.Plugins.JavascriptApiTest do
     {"a cycle is not JSON", "const a = {}\na.a = a\nreturn a", [settings: %{"target" => @got}],
      {:fun, :invalid}},
 
+    # Outputs: what cannot be a step's named values fails the step, as in Lua
+    {"outputs that is no object is refused", ~s|outputs = 5\nreturn "x"|, [],
+     {:error, :invalid_result, "outputs must be an object of names to values"}},
+    {"outputs that is an array is refused", ~s|outputs = [1]\nreturn "x"|, [],
+     {:error, :invalid_result, "outputs must be an object of names to values"}},
+    {"outputs that is not JSON is refused", ~s|outputs.a = outputs\nreturn "x"|, [],
+     {:fun, :invalid_outputs}},
+    {"outputs left null is none", ~s|outputs = null\nreturn "x"|, [], {:body, "x"}},
+
     # Bodies
     {"non-ASCII text round-trips", ~s|return req.body + " ✓"|, [message: "grüße"],
      {:body, "grüße ✓"}},
@@ -74,14 +83,18 @@ defmodule Alternera.Plugins.JavascriptApiTest do
      {:error, "store_invalid_value", "a store name is text, got 1"}},
 
     # Store
+    {"update of a missing key not created is undefined",
+     ~s|return String(store.update("s", "none", { mode: "increment" }))|, [],
+     {:body, "undefined"}},
+    {"update that sets false answers false, not a miss",
+     ~s|store.put("s", "b", true)\nreturn String(store.update("s", "b", { mode: "replace", value: false }))|,
+     [], {:body, "false"}},
     {"put with if_absent on a key that is there is false",
      ~s|store.put("s", "k", 1)\nreturn String(store.put("s", "k", 2, { if_absent: true }))|, [],
      {:body, "false"}},
     {"update increments",
      ~s|return String(store.update("s", "n", { mode: "increment", by: 2, create_if_missing: true }))|,
      [], {:body, "2"}},
-    {"update of a missing key is false",
-     ~s|return String(store.update("s", "none", { mode: "increment" }))|, [], {:body, "false"}},
     {"delete answers whether it deleted",
      ~s|store.put("s", "d", 1)\nreturn [store.delete("s", "d"), store.delete("s", "d")].join()|,
      [], {:body, "true,false"}},
@@ -128,7 +141,7 @@ defmodule Alternera.Plugins.JavascriptApiTest do
     assert {:error, [message]} =
              Javascript.init(%{"direction" => "request", "source" => "const a = 1\n\nlet = = 2"})
 
-    assert message =~ "JavaScript does not compile: line 3: SyntaxError"
+    assert message =~ "source does not compile: line 3: SyntaxError"
   end
 
   test "the check answers the line and message for the editor" do
@@ -169,6 +182,26 @@ defmodule Alternera.Plugins.JavascriptApiTest do
 
     assert_received {:called, {"c", %{"n" => 1}}}
     check(result, {:body, "kit body/done/from callee"}, source, [])
+  end
+
+  test "pipeline.call: vars are the callee's from then on, read from a real view" do
+    view = Map.put(PluginTest.context().view, :vars, %{"mine" => "before", "kept" => 1})
+
+    run = fn _target, state, _time_left ->
+      callee_view = %{view | vars: %{"mine" => "after", "kept" => 1, "added" => true}}
+      {{:ok, %{view: callee_view, current: "kit body", result: true}}, state}
+    end
+
+    source = """
+    const before = vars.mine
+    pipeline.call("c", {})
+    return [before, vars.mine, vars.kept, vars.added].join(",")
+    """
+
+    result =
+      run(source, context: %{view: view, call_pipeline: %{run: run, state: nil}})
+
+    check(result, {:body, "before,after,1,true"}, source, [])
   end
 
   ## Running and checking
@@ -239,6 +272,11 @@ defmodule Alternera.Plugins.JavascriptApiTest do
     do: assert({:error, ^type, ^message} = result)
 
   defp check(result, {:fun, name}, _source, _options), do: apply(__MODULE__, name, [result])
+
+  def invalid_outputs(result) do
+    assert {:error, :invalid_result, message} = result
+    assert message =~ "outputs:"
+  end
 
   def invalid_naming_stringify(result) do
     assert {:error, :invalid_result, message} = result

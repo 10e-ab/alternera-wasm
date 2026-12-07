@@ -1,8 +1,10 @@
 defmodule Alternera.PluginWasmFramework.Runtime.Wasmex do
   @moduledoc """
   `PluginWasmFramework.Runtime` on wasmex 0.18.1, a precompiled NIF over
-  Wasmtime. Experimental: the binding is chosen for good at the gate after
-  the first language plugin, with numbers from the Observatory.
+  Wasmtime, inside the node: the runtime a node without the host program
+  falls back to (`Runtime.resolve/0`), or the one the configuration
+  names. It cannot see a guest grow, so a call with `claim: true` claims
+  its whole memory limit past the free floor before it starts.
 
   One engine per node (`engine/0`, Cranelift optimising for speed), every
   module compiled with it once (`prepare/1`). A call (`call/5`):
@@ -48,6 +50,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Wasmex do
 
   require Logger
 
+  alias Alternera.Plugin.Host
+  alias Alternera.PluginWasmFramework.Frame
   alias Alternera.PluginWasmFramework.Runtime
   alias Alternera.PluginWasmFramework.Slots
   alias Wasmex.Engine
@@ -169,6 +173,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Wasmex do
   @impl Runtime
   def call(%__MODULE__{} = prepared, export, input, limits, host) do
     caller = self()
+
     ref = make_ref()
     deadline = now() + limits.timeout_ms
 
@@ -206,16 +211,42 @@ defmodule Alternera.PluginWasmFramework.Runtime.Wasmex do
     call = Map.put(call, :tenant, tenant)
 
     case Slots.acquire_first(worker, tenant, deadline, Map.get(limits, :nested, false)) do
-      {:ok, slot} ->
-        send(worker, {ref, :go})
-
-        call
-        |> Map.merge(%{slot: slot, running_since: now_us()})
-        |> serve(deadline + @caller_slack_ms)
-
-      :busy ->
-        stop(call)
+      {:ok, slot} -> claimed(call, slot, limits, deadline)
+      :busy -> stop(call)
     end
+  end
+
+  # wasmex has no hook on a guest's growth, so a call that asks for its
+  # growth to be claimed (`claim: true`) claims its whole memory limit past
+  # the free floor (`Runtime.Port.free_bytes/0`, the floor the port runtime
+  # claims nothing below) once it has its slot, so a call waiting for one
+  # holds nothing, and gives it back when the call ends.
+  defp claimed(call, slot, limits, deadline) do
+    case claim(limits) do
+      {:ok, claim} ->
+        send(call.worker, {call.ref, :go})
+
+        try do
+          call
+          |> Map.merge(%{slot: slot, running_since: now_us()})
+          |> serve(deadline + @caller_slack_ms)
+        after
+          if claim, do: Host.release_held_bytes(claim)
+        end
+
+      {:error, kind, message} ->
+        # The worker never started; its slot goes back as it exits.
+        {_timeout, stats, state} = stop(call)
+        {{:error, {:claim_refused, kind, message}}, stats, state}
+    end
+  end
+
+  defp claim(limits) do
+    bytes = limits.memory_bytes - Runtime.Port.free_bytes()
+
+    if Map.get(limits, :claim, false) and bytes > 0,
+      do: Host.claim_held_bytes(bytes, 1),
+      else: {:ok, nil}
   end
 
   # The calling process: serves the worker's host requests until it
@@ -279,22 +310,12 @@ defmodule Alternera.PluginWasmFramework.Runtime.Wasmex do
   defp now_us, do: System.monotonic_time(:microsecond)
 
   defp host_reply(host, {:call, op, arg}) do
-    case host.call.(op, arg, host.state) do
-      {{:ok, answer}, state} ->
-        {[0 | answer], state}
-
-      {{:error, type, message}, state} ->
-        {[1, field(type), field(message)], state}
-    end
+    {answer, state} = host.call.(op, arg, host.state)
+    {Frame.host_answer(answer), state}
   end
 
   defp host_reply(host, {:body, which, offset, len}),
     do: host.body.(which, offset, len, host.state)
-
-  defp field(text) do
-    text = IO.iodata_to_binary(text)
-    [<<byte_size(text)::little-32>>, text]
-  end
 
   # What the worker sent before it was killed: a host request, its answer.
   defp flush(ref) do
@@ -493,9 +514,22 @@ defmodule Alternera.PluginWasmFramework.Runtime.Wasmex do
   # write the answer back.
   defp answer(call, "host_call", %{caller: caller, memory: memory}, params, token) do
     [op_ptr, op_len, arg_ptr, arg_len] = params
-    op = Memory.read_binary(caller, memory, op_ptr, op_len)
-    arg = if arg_len > 0, do: Memory.read_binary(caller, memory, arg_ptr, arg_len), else: <<>>
-    reply = call |> relay({:call, op, arg}) |> IO.iodata_to_binary()
+
+    # An operation or argument over the caps is refused here, before it is
+    # copied out of guest memory into the node.
+    reply =
+      case Frame.host_call_within_caps(op_len, arg_len) do
+        :ok ->
+          op = Memory.read_binary(caller, memory, op_ptr, op_len)
+
+          arg =
+            if arg_len > 0, do: Memory.read_binary(caller, memory, arg_ptr, arg_len), else: <<>>
+
+          call |> relay({:call, op, arg}) |> IO.iodata_to_binary()
+
+        error ->
+          error |> Frame.host_answer() |> IO.iodata_to_binary()
+      end
 
     packed =
       case guest_alloc(call, caller, byte_size(reply)) do

@@ -6,7 +6,8 @@ defmodule Alternera.PluginWasmFramework.MemoryLimitTest do
   @mib 1_048_576
 
   test "the default is Flat 4 MiB" do
-    assert MemoryLimit.parse(nil, true) == {:ok, {:flat, 4}}
+    assert MemoryLimit.schema_field(8).default == %{"mode" => "flat", "mib" => 4}
+    assert MemoryLimit.parse(%{"mode" => "flat"}, true) == {:ok, {:flat, 4}}
     assert MemoryLimit.bytes({:flat, 4}, 0) == 4 * @mib
   end
 
@@ -19,14 +20,15 @@ defmodule Alternera.PluginWasmFramework.MemoryLimitTest do
     assert MemoryLimit.bytes({:body, 8}, 100 * @mib) == MemoryLimit.ceiling_mib() * @mib
   end
 
-  test "a flat limit over the ceiling, a bad mode and stray keys are refused" do
-    assert {:error, message} = MemoryLimit.parse(%{"mode" => "flat", "mib" => 10_000}, true)
-    assert message =~ "max_memory_mib"
-    assert {:error, _} = MemoryLimit.parse(%{"mode" => "heap"}, true)
-    assert {:error, _} = MemoryLimit.parse(%{"mode" => "flat", "mb" => 3}, true)
-    assert {:error, _} = MemoryLimit.parse(%{"mode" => "body", "factor" => 0}, true)
-    assert {:error, message} = MemoryLimit.parse("big", true, 12)
-    assert message =~ ~s({"mode": "body", "factor": 12})
+  test "the field bounds the numbers by the ceiling; parse refuses the other mode's number" do
+    field = MemoryLimit.schema_field(12)
+    assert %{range: {1, ceiling}} = Enum.find(field.fields, &(&1.key == "mib"))
+    assert ceiling == MemoryLimit.ceiling_mib()
+
+    assert {:error, ["factor"], _} = MemoryLimit.parse(%{"mode" => "flat", "factor" => 3}, true)
+    assert {:error, ["mib"], _} = MemoryLimit.parse(%{"mode" => "body", "mib" => 3}, true)
+    assert {:error, ["mode"], message} = MemoryLimit.parse(%{"mode" => "body"}, false)
+    assert message =~ "reads_body"
   end
 
   test "words for a failure and the summary" do

@@ -1,9 +1,10 @@
 defmodule Alternera.PluginWasmFramework.Application do
   @moduledoc """
   Starts `Slots`, the node's limit on guests running at once,
-  `UploadedModules`, the node's cache of uploaded modules, and
+  `UploadedModules`, the node's cache of uploaded modules (with the
+  process that owns its tables and the tasks its compiles run in), and
   `Runtime.Port.Pool`, the processes of the port runtime. The package is a
-  dependency of every language plugin, so all three are up before a
+  dependency of every language plugin, so all of them are up before a
   language step runs.
 
   The runtime is settled first (`Runtime.resolve/0`: the port runtime
@@ -25,6 +26,10 @@ defmodule Alternera.PluginWasmFramework.Application do
 
     children = [
       Alternera.PluginWasmFramework.Slots,
+      # The uploaded modules' tables, owned apart from the server that
+      # works on them, and the tasks its compiles run in.
+      Alternera.PluginWasmFramework.UploadedModules.Tables,
+      {Task.Supervisor, name: Alternera.PluginWasmFramework.CompileTasks},
       Alternera.PluginWasmFramework.UploadedModules,
       Pool
     ]

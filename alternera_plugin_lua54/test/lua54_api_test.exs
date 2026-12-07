@@ -215,7 +215,7 @@ defmodule Alternera.Plugins.Lua54ApiTest do
     assert {:error, [message]} =
              Lua54.init(%{"direction" => "request", "source" => "local a = 1\n\nlocal = 2"})
 
-    assert message =~ "Lua 5.4 does not compile: line 3: <name> expected near '='"
+    assert message =~ "source does not compile: line 3: <name> expected near '='"
   end
 
   test "the check answers the line and message for the editor" do
@@ -223,6 +223,14 @@ defmodule Alternera.Plugins.Lua54ApiTest do
     assert :ok = Language.check(language, "return 1")
     assert {:error, [line]} = Language.check(language, "return 1\n)")
     assert line =~ ~r/^line 2: /
+  end
+
+  test "a check message that quotes bytes that are not UTF-8 still answers its line" do
+    language = Lua54.language()
+    source = "local a = 1\nx = \"ab" <> <<0xFF, 0xFE>> <> "\n"
+    assert {:error, [line]} = Language.check(language, source)
+    assert line =~ ~r/^line 2: /
+    assert String.valid?(line)
   end
 
   test "pipeline.call: the callee's body is the step's own from then on" do

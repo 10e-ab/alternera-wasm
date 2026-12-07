@@ -64,6 +64,20 @@ defmodule Alternera.PluginWasmFramework.Language do
 
   ## Settings
 
+  `settings_schema/1` declares them, and `init/2`, `load_step/2` and
+  `errors/2` check them against it with
+  `Alternera.Plugin.Settings.cast_schema/3`: keys, types, ranges, the
+  direction, the To list, defaults. What it cannot say is checked here
+  after it, each refusal an `Alternera.Plugin.SettingError` at its key.
+  A plugin delegates `init/1` and `load/1` rather than taking `use
+  Alternera.Plugin, settings: :cast`, whose `settings_opts/1` runs for a
+  save and a load alike: a load must not compile the source or find the
+  step's module.
+
+  Settings are string-keyed, as a step stores them; `cast_schema/3`
+  refuses a map with atom keys, so a caller holding atom keys converts
+  them first.
+
   Close to Script's, so what a user knows carries over:
 
     * `direction`: `request` or `response` (`answer` in an Implementation
@@ -147,8 +161,8 @@ defmodule Alternera.PluginWasmFramework.Language do
   (`Files.info/3`, remembered per node), so a step never runs a digest
   only another tenant uploaded, though the compiled module is shared by
   digest (`UploadedModules`). On a miss the module compiles before the
-  call, one compile at a time on the node, waiting at most
-  the step's time left less a margin, and at most
+  call (at most `UploadedModules.compile_concurrency/0` at once on the
+  node), waiting at most the step's time left less a margin, and at most
   `UploadedModules.compile_wait_ms/0` (then `module_not_ready`); the
   wait comes out of the time the run then has. Host calls go through the
   module's declaration and the step's bindings (`Uses.translate/3`).
@@ -162,11 +176,12 @@ defmodule Alternera.PluginWasmFramework.Language do
   Before the call the step claims what it brings into the call against
   the application's held-bytes budget (`Plugin.Host.claim_held_bytes/2`,
   one byte per byte: the request frame and the body it holds) and gives
-  it back after. The guest's own memory is not claimed: it is bounded per
-  call by the memory limit and the node's ceiling, and claiming the whole
-  limit for every call would refuse steps under load that use a fraction
-  of it. A refused claim fails the step as the application's own refusals
-  do (`Plugin.Host.claim_refusal/2`).
+  it back after. The guest's memory past a free floor is claimed by the
+  runtime (`claim: true` in the call's limits: `Runtime.Port` as it
+  grows, `Runtime.Wasmex` as its whole limit before the call), and a
+  reply of 64 KiB or more while it is decoded. A refused claim fails the
+  step as the application's own refusals do
+  (`Plugin.Host.claim_refusal/2`).
   """
 
   require Logger
@@ -183,6 +198,8 @@ defmodule Alternera.PluginWasmFramework.Language do
   alias Alternera.Plugin.Provisional.Reductions
   alias Alternera.Plugin.Provisional.SecretReads
   alias Alternera.Plugin.Provisional.Store
+  alias Alternera.Plugin.SettingError
+  alias Alternera.Plugin.Settings
   alias Alternera.Plugin.Signature
   alias Alternera.Plugin.Targets
   alias Alternera.Plugin.Variables
@@ -244,9 +261,6 @@ defmodule Alternera.PluginWasmFramework.Language do
           body_factor: pos_integer()
         }
 
-  @keys ~w(direction source target targets reads_body memory_limit)
-  @step_module_keys ~w(module bindings)
-  @digest ~r/\Asha256:([0-9a-f]{64})\z/
   @max_name_bytes 255
   @max_source_bytes 64 * 1024
   # The runtime's deadline is the step's time left less this: a call
@@ -256,6 +270,7 @@ defmodule Alternera.PluginWasmFramework.Language do
   # before the runner stops it at its time left, with room for a loaded
   # node.
   @deadline_margin_ms 200
+  @claim_reply_from 65_536
   @default_time_ms 10_000
   @check_time_ms 2_000
 
@@ -299,188 +314,151 @@ defmodule Alternera.PluginWasmFramework.Language do
   def max_source_bytes, do: @max_source_bytes
 
   @doc """
-  Checks a step's settings and prepares them (`c:Alternera.Plugin.init/1`),
-  the source compiled by the module's `alternera_check`.
+  Checks a step's settings and prepares them (`c:Alternera.Plugin.init/1`):
+  the schema's checks (`settings_schema/1`, through
+  `Alternera.Plugin.Settings.cast_schema/3`), then what it cannot say, the
+  source compiled by the module's `alternera_check`. Each error is worded
+  as `Settings.message/2` words it.
   """
   @spec init(t(), term()) :: {:ok, map()} | {:error, [String.t()]}
-  def init(lang, settings), do: init(lang, settings, true)
+  def init(lang, settings), do: lang |> prepare(settings, true) |> rendered(lang)
 
   @doc """
   Prepares saved settings for a run (`c:Alternera.Plugin.load/1`) as
-  `init/2` does, without compiling the source again: it was checked when
-  it was saved, and a load prepares every step of a tenant's pipelines.
-  A source that no longer compiles fails its runs as a `script_error`.
+  `init/2` does, without compiling the source or finding the step's
+  module: they were checked when they were saved, and a load prepares
+  every step of a tenant's pipelines. A source that no longer compiles
+  fails its runs as a `script_error`.
   """
   @spec load_step(t(), term()) :: {:ok, map(), [String.t()]} | {:error, [String.t()]}
   def load_step(lang, settings) do
-    with {:ok, opts} <- init(lang, settings, false), do: {:ok, opts, []}
+    with {:ok, opts} <- lang |> prepare(settings, false) |> rendered(lang), do: {:ok, opts, []}
   end
 
-  defp init(%__MODULE__{} = lang, settings, check?) when is_map(settings) do
-    settings = Map.new(settings, fn {key, value} -> {to_string(key), value} end)
+  @doc """
+  What `load_step/2` refuses in `settings`, each at its key
+  (`Alternera.Plugin.SettingError`), `[]` for nothing: the step editor's
+  check as the settings are edited.
+  """
+  @spec errors(t(), term()) :: [SettingError.t()]
+  def errors(lang, settings) do
+    case prepare(lang, settings, false) do
+      {:ok, _opts} -> []
+      {:error, errors} -> errors
+    end
+  end
 
-    with :ok <- known_keys(lang, settings),
-         {:ok, step_module} <- step_module(lang, settings, check?),
-         {:ok, direction, access} <- direction(lang, settings["direction"]),
-         {:ok, reads_body?} <- reads_body(lang, settings["reads_body"]),
-         {:ok, memory} <-
-           prefixed(
-             MemoryLimit.parse(settings["memory_limit"], reads_body?, lang.body_factor),
-             lang
-           ),
-         {:ok, target, rows} <- targets(lang, settings, direction, access),
-         {:ok, source} <- source(lang, settings["source"], check?, step_module) do
+  @doc "`error` in the words `init/2` gives it (`Settings.message/2`)."
+  @spec message(t(), SettingError.t()) :: String.t()
+  def message(lang, error), do: Settings.message(settings_schema(lang), error)
+
+  defp rendered({:ok, opts}, _lang), do: {:ok, opts}
+  defp rendered({:error, errors}, lang), do: {:error, Enum.map(errors, &message(lang, &1))}
+
+  defp prepare(%__MODULE__{} = lang, settings, check?) do
+    cast =
+      Settings.cast_schema(settings_schema(lang), settings,
+        directional: true,
+        outputs: outputs(),
+        configurable: []
+      )
+
+    with {:ok, %Settings{values: values} = cast} <- cast,
+         {:ok, memory} <- memory(values["memory_limit"], values["reads_body"], lang.body_factor),
+         {:ok, target, rows} <- targets(cast),
+         {:ok, step_module} <- step_module(lang, values, check?),
+         {:ok, source} <- source(lang, values["source"], check?, step_module) do
       {:ok,
        %{
          step_module: step_module,
-         direction: direction,
-         answer?: access == :answer,
+         direction: cast.side,
+         answer?: cast.direction == :answer,
          source: source,
          target: target,
          target_row?:
            target != nil and
              (Map.has_key?(settings, "target") or Map.has_key?(settings, "targets")),
          outputs: rows,
-         reads_body: reads_body?,
+         reads_body: values["reads_body"],
          memory: memory
        }}
-    else
-      {:error, messages} when is_list(messages) -> {:error, messages}
-      {:error, message} -> {:error, [message]}
     end
   end
 
-  defp init(%__MODULE__{name: name}, _settings, _check?),
-    do: {:error, ["#{name} settings must be an object"]}
-
-  defp known_keys(lang, settings) do
-    keys = if lang.step_module?, do: @keys ++ @step_module_keys, else: @keys
-
-    case Map.keys(settings) -- keys do
-      [] ->
-        :ok
-
-      unknown ->
-        {:error, "Unknown #{lang.name} setting(s): #{Enum.join(Enum.sort(unknown), ", ")}"}
+  defp memory(setting, reads_body?, body_factor) do
+    case MemoryLimit.parse(setting, reads_body?, body_factor) do
+      {:ok, limit} -> {:ok, limit}
+      {:error, key, message} -> refused(["memory_limit" | key], message)
     end
   end
 
-  defp direction(_lang, "request"), do: {:ok, :request, :request}
-  defp direction(_lang, "response"), do: {:ok, :response, :response}
-  defp direction(_lang, "answer"), do: {:ok, :request, :answer}
-  defp direction(lang, nil), do: {:error, "#{lang.name} needs a direction: request or response"}
+  # The To list, the single `target` read as its one row: the body row is
+  # the target, the rest outputs rows. Without either, the direction's
+  # whole body (an answer's response body); a list without a body row
+  # writes the returned value nowhere.
+  defp targets(%Settings{targets: rows, direction: direction, raw: raw}) do
+    rows = Enum.with_index(rows || [])
 
-  defp direction(lang, other),
-    do: {:error, "#{lang.name} direction must be request or response, got #{inspect(other)}"}
+    case Enum.split_with(rows, fn {row, _at} -> row.output == "body" end) do
+      {[], output_rows} ->
+        listed? = Map.has_key?(raw, "targets") or Map.has_key?(raw, "target")
+        target = if listed?, do: nil, else: Location.own_body_at(direction)
+        {:ok, target, Enum.map(output_rows, &elem(&1, 0))}
 
-  defp reads_body(_lang, nil), do: {:ok, true}
-  defp reads_body(_lang, value) when is_boolean(value), do: {:ok, value}
+      {[{%{to: %{in: kind, path: [_ | _]}}, at}], _rows}
+      when kind in [:request_body, :response_body] ->
+        refused(
+          ["targets", at, "to"],
+          "to: a script writes a whole body; to change one field, decode and encode the body in the script"
+        )
 
-  defp reads_body(lang, other),
-    do: {:error, "#{lang.name}: reads_body is true or false, got #{inspect(other)}"}
+      {[{row, _at}], output_rows} ->
+        {:ok, row.to, Enum.map(output_rows, &elem(&1, 0))}
 
-  defp prefixed({:error, message}, lang), do: {:error, "#{lang.name} " <> message}
-  defp prefixed(ok, _lang), do: ok
-
-  # The To list: its body row is the target, the rest outputs rows; without
-  # one, the single `target`, its direction's whole body by default.
-  defp targets(lang, %{"targets" => _rows} = settings, direction, access) do
-    case Targets.parse(settings, outputs(), access) do
-      {:ok, rows} ->
-        case Enum.split_with(rows, &(&1.output == "body")) do
-          {[], output_rows} ->
-            {:ok, nil, output_rows}
-
-          {[row], output_rows} ->
-            with {:ok, target} <- target(lang, Location.to_settings(row.to), direction, access),
-                 do: {:ok, target, output_rows}
-
-          {_several, _rows} ->
-            {:error, "#{lang.name}: the returned value goes to one place: one Result row"}
-        end
-
-      {:error, message} ->
-        {:error, "#{lang.name}: " <> message}
+      {[_first, _second | _more], _rows} ->
+        refused(["targets"], "targets must send the returned value to one place: one Result row")
     end
   end
-
-  defp targets(lang, settings, direction, access) do
-    with {:ok, target} <- target(lang, settings["target"], direction, access),
-         do: {:ok, target, []}
-  end
-
-  defp target(_lang, nil, _direction, :answer), do: {:ok, %{in: :response_body, path: nil}}
-  defp target(_lang, nil, direction, _access), do: {:ok, own_location(direction)}
-
-  defp target(lang, settings, _direction, access) do
-    with {:ok, target} <- prefix_error(Location.parse(settings), "#{lang.name} target: "),
-         :ok <- whole_body(lang, target),
-         :ok <- prefix_error(Location.allowed(target, access, :write), "#{lang.name}: ") do
-      {:ok, target}
-    end
-  end
-
-  defp prefix_error({:error, message}, prefix), do: {:error, prefix <> message}
-  defp prefix_error(ok, _prefix), do: ok
-
-  defp whole_body(lang, %{in: kind, path: [_ | _]}) when kind in [:request_body, :response_body],
-    do:
-      {:error,
-       "#{lang.name} target: a script writes a whole body; to change one field, decode and encode the body in the script"}
-
-  defp whole_body(_lang, _target), do: :ok
 
   # The uploaded module a step pins and its bindings. With `check?` the
   # module is found by digest (compiled when this node has not yet) and
   # the bindings checked against what it declares; a load checks the
   # shape only, and the run checks the rest.
-  defp step_module(%__MODULE__{step_module?: false}, _settings, _check?), do: {:ok, nil}
+  defp step_module(%__MODULE__{step_module?: false}, _values, _check?), do: {:ok, nil}
 
-  defp step_module(lang, settings, check?) do
-    with {:ok, digest, name} <- module_setting(lang, settings["module"]),
-         {:ok, bindings} <- prefixed_bindings(lang, settings["bindings"]),
+  defp step_module(lang, %{"module" => module} = values, check?) do
+    "sha256:" <> digest = module["digest"]
+
+    with {:ok, bindings} <- bindings(values["bindings"]),
          {:ok, entry} <- if(check?, do: any_entry(lang, digest), else: {:ok, nil}),
-         :ok <- if(entry, do: bound(lang, entry.uses, bindings), else: :ok) do
-      {:ok, %{digest: digest, name: name, bindings: bindings, entry: entry}}
+         :ok <- if(entry, do: bound(entry.uses, bindings), else: :ok) do
+      {:ok, %{digest: digest, name: module["name"], bindings: bindings, entry: entry}}
     end
   end
 
-  defp module_setting(lang, nil),
-    do: {:error, "#{lang.name} needs a module: upload a compiled .wasm file into the step"}
-
-  defp module_setting(lang, %{} = module) do
-    module = Map.new(module, fn {key, value} -> {to_string(key), value} end)
-
-    with [] <- Map.keys(module) -- ~w(digest name),
-         digest when is_binary(digest) <- module["digest"],
-         [_all, hex] <- Regex.run(@digest, digest),
-         name when is_binary(name) and name != "" and byte_size(name) <= @max_name_bytes <-
-           module["name"] do
-      {:ok, hex, name}
-    else
-      [_ | _] = unknown ->
-        {:error, "#{lang.name} module: unknown key(s) #{Enum.join(Enum.sort(unknown), ", ")}"}
-
-      _other ->
-        {:error,
-         ~s(#{lang.name} module must be {"digest": "sha256:<64 hex digits>", "name": "file.wasm"})}
-    end
-  end
-
-  defp module_setting(lang, _other), do: module_setting(lang, :bad)
-
-  defp prefixed_bindings(lang, bindings) do
+  defp bindings(bindings) do
     case Uses.bindings(bindings) do
       {:ok, bindings} -> {:ok, bindings}
-      {:error, message} -> {:error, "#{lang.name} " <> message}
+      {:error, message} -> refused(["bindings"], message)
     end
   end
 
-  defp bound(lang, uses, bindings) do
-    case Uses.check_bindings(uses, bindings) do
+  defp bound(uses, bindings) do
+    case binding_errors(uses, bindings) do
       [] -> :ok
-      problems -> {:error, Enum.map(problems, &"#{lang.name}: #{&1}")}
+      errors -> {:error, errors}
     end
+  end
+
+  @doc """
+  The bindings' problems against the module's declaration
+  (`Uses.check_bindings/2`), each at its parameter's key
+  (`["bindings", "stores", "sessions"]`).
+  """
+  @spec binding_errors(Uses.t(), Uses.bindings()) :: [SettingError.t()]
+  def binding_errors(uses, bindings) do
+    for {kind, name, problem} <- Uses.check_bindings(uses, bindings),
+        do: SettingError.new(["bindings", Atom.to_string(kind), name], problem)
   end
 
   # The module by digest alone, whichever tenant stored it: a save has no
@@ -493,11 +471,10 @@ defmodule Alternera.PluginWasmFramework.Language do
         {:ok, entry}
 
       :not_ready ->
-        {:error,
-         "#{lang.name}: the module is still being compiled on this node; save again shortly"}
+        refused(["module"], "module is still being compiled on this node; save again shortly")
 
       {:error, message} ->
-        {:error, "#{lang.name} module sha256:#{digest}: #{message}"}
+        refused(["module"], "module sha256:#{digest}: #{message}")
     end
   end
 
@@ -513,47 +490,43 @@ defmodule Alternera.PluginWasmFramework.Language do
   defp source(lang, nil, check?, %{} = step_module), do: source(lang, "", check?, step_module)
   defp source(_lang, nil, _check?, nil), do: {:ok, nil}
 
-  defp source(lang, source, check?, step_module) when is_binary(source) do
+  defp source(lang, source, check?, step_module) do
     cond do
-      step_module == nil and String.trim(source) == "" ->
-        {:ok, nil}
-
-      byte_size(source) > @max_source_bytes ->
-        {:error,
-         "#{lang.name} source is #{byte_size(source)} bytes; at most #{@max_source_bytes}"}
-
-      not String.valid?(source) ->
-        {:error, "#{lang.name} source is not valid UTF-8"}
-
-      not check? ->
-        {:ok, source}
-
-      true ->
-        checked(lang, source, step_module)
+      step_module == nil and String.trim(source) == "" -> {:ok, nil}
+      not String.valid?(source) -> refused(["source"], "source must be valid UTF-8")
+      not check? -> {:ok, source}
+      true -> checked(lang, source, step_module)
     end
   end
-
-  defp source(lang, other, _check?, _step_module),
-    do: {:error, "#{lang.name} source must be text, got #{inspect(other, limit: 3)}"}
 
   # A module's configuration is checked by the module, a source by the
   # language's.
-  defp checked(lang, source, nil) do
-    case check(lang, source) do
-      :ok -> {:ok, source}
-      {:error, problems} -> {:error, Enum.map(problems, &"#{lang.name} does not compile: #{&1}")}
-    end
-  end
-
   defp checked(lang, source, step_module) do
-    case check_with(lang, step_module.entry.module, source) do
-      :ok ->
-        {:ok, source}
+    result =
+      if step_module,
+        do: check_with(lang, step_module.entry.module, source),
+        else: check(lang, source)
 
-      {:error, problems} ->
-        {:error, Enum.map(problems, &"#{lang.name} configuration is refused: #{&1}")}
+    case result do
+      :ok -> {:ok, source}
+      {:error, problems} -> {:error, source_errors(lang, problems)}
     end
   end
+
+  @doc """
+  A compile check's problems (`check/2`, `check_with/3`) as errors at
+  `["source"]`: the source does not compile, or the step's module
+  refuses its configuration.
+  """
+  @spec source_errors(t(), [String.t()]) :: [SettingError.t()]
+  def source_errors(%__MODULE__{step_module?: true}, problems),
+    do:
+      Enum.map(problems, &SettingError.new(["source"], "source is refused by the module: " <> &1))
+
+  def source_errors(_lang, problems),
+    do: Enum.map(problems, &SettingError.new(["source"], "source does not compile: " <> &1))
+
+  defp refused(key, message), do: {:error, [SettingError.new(key, message)]}
 
   @doc """
   Compiles `source` without running it (the module's `alternera_check`):
@@ -650,7 +623,7 @@ defmodule Alternera.PluginWasmFramework.Language do
   """
   @spec pinned_files(map()) :: [Alternera.Plugin.Provisional.Files.pinned()]
   def pinned_files(settings) do
-    case settings["module"] || settings[:module] do
+    case settings["module"] do
       %{"digest" => "sha256:" <> hex} = module when is_binary(hex) ->
         name = module["name"]
         [%{digest: hex, name: if(is_binary(name), do: name)}]
@@ -666,17 +639,18 @@ defmodule Alternera.PluginWasmFramework.Language do
     [
       %{
         key: "direction",
-        type: :enum,
+        type: :direction,
+        allows: [:request, :response, :answer],
         required: true,
-        values: ~w(request response),
         description:
-          "When the script runs: on the request, or on the response, where it reads the response too."
+          "When the script runs: on the request, or on the response, where it reads the response too (`answer` in an Implementation of own steps)."
       },
       %{
         key: "source",
         configurable: false,
         type: :string,
         required: false,
+        max_length: @max_source_bytes,
         description:
           "The #{name} script, at most #{div(@max_source_bytes, 1024)} KiB; it must compile. It reads `req`, the request, and in a response step `res`, the response (headers with lower-case names, the content type, and the body through its reader when the step reads its body), `vars`, `steps`, `input` and `context`, and in a catch or On error `err`; it may set named values in `outputs`. What it returns goes to `target`: a string for a body, a header or a query parameter, any JSON value for a variable; nothing leaves the target as it was. Each call runs with the step's time left and the memory limit. Without a source the step does nothing."
       },
@@ -685,17 +659,11 @@ defmodule Alternera.PluginWasmFramework.Language do
         configurable: false,
         type: :boolean,
         required: false,
+        default: true,
         description:
           "Whether the step holds its direction's body for the script; on when absent. Off, the step runs on the message's head and holds no body."
       },
-      %{
-        key: "memory_limit",
-        configurable: false,
-        type: :map,
-        required: false,
-        description:
-          ~s[The memory one call may use: {"mode": "flat", "mib": 4} (the default, enough for a JSON body up to about 300 KB), or {"mode": "body", "factor": #{lang.body_factor}}, a multiple of the body the step holds, never under #{MemoryLimit.floor_mib()} MiB. This node allows at most #{MemoryLimit.ceiling_mib()} MiB per call.]
-      },
+      MemoryLimit.schema_field(lang.body_factor),
       Location.schema_field(
         "target",
         "Where the returned value goes. Defaults to the whole body of the step's direction.",
@@ -705,6 +673,45 @@ defmodule Alternera.PluginWasmFramework.Language do
         outputs(),
         "The returned value goes to one place at most (a Result row); outputs rows each take a name the script sets in its outputs."
       )
+    ] ++ module_fields(lang)
+  end
+
+  defp module_fields(%__MODULE__{step_module?: false}), do: []
+
+  defp module_fields(_lang) do
+    [
+      %{
+        key: "module",
+        configurable: false,
+        type: :map,
+        required: true,
+        fields: [
+          %{
+            key: "digest",
+            type: :string,
+            required: true,
+            pattern: "\\Asha256:[0-9a-f]{64}\\z",
+            description: "The module's SHA-256, `sha256:` and 64 hex digits."
+          },
+          %{
+            key: "name",
+            type: :string,
+            required: true,
+            min_length: 1,
+            max_length: @max_name_bytes,
+            description: "The name of the file it was uploaded from."
+          }
+        ],
+        description: "The compiled .wasm module uploaded into the step, by digest and file name."
+      },
+      %{
+        key: "bindings",
+        configurable: false,
+        type: :map,
+        required: false,
+        description:
+          "For each kind (`stores`, `pipelines`, `variables`, `secrets`), the module's parameter names mapped to the names they stand for."
+      }
     ]
   end
 
@@ -915,19 +922,26 @@ defmodule Alternera.PluginWasmFramework.Language do
   end
 
   # Where the returned value goes, from stored settings, without checking
-  # the source.
+  # the rest: the direction and the To list cast alone.
   defp place(settings) do
-    lang = %__MODULE__{
-      plugin: nil,
-      name: "",
-      editor_mode: "",
-      starter: %{},
-      editor: nil
-    }
+    schema = [
+      %{
+        key: "direction",
+        type: :direction,
+        allows: [:request, :response, :answer],
+        required: true
+      },
+      Location.schema_field("target", "", false),
+      Targets.schema_field(outputs())
+    ]
 
-    with {:ok, direction, access} <- direction(lang, settings["direction"]),
-         {:ok, target, _rows} <- targets(lang, settings, direction, access) do
-      {direction, access, target}
+    with {:ok, cast} <-
+           Settings.cast_schema(schema, Map.take(settings, ~w(direction target targets)),
+             outputs: outputs(),
+             configurable: []
+           ),
+         {:ok, target, _rows} <- targets(cast) do
+      {cast.side, cast.direction, target}
     else
       _refused -> :error
     end
@@ -1031,9 +1045,12 @@ defmodule Alternera.PluginWasmFramework.Language do
             outer_host_us = take_host_us()
 
             {result, stats, state} =
-              module.runtime.call(module.prepared, "alternera_run", frame, limits, host)
-
-            HostCalls.close(state)
+              try do
+                module.runtime.call(module.prepared, "alternera_run", frame, limits, host)
+              after
+                # By the run's first state: a runtime that raised lost its last.
+                HostCalls.close(host.state)
+              end
 
             elapsed = System.monotonic_time(:microsecond) - started
             note_guest_time(stats, elapsed, take_host_us())
@@ -1342,20 +1359,27 @@ defmodule Alternera.PluginWasmFramework.Language do
 
   ## The result
 
-  defp settle({:ok, reply}, lang, opts, context, state, run) do
-    case Frame.decode_reply(reply) do
-      {:error, message} ->
-        warn(lang, context, "answered what the proxy cannot read: #{message}")
+  # A reply past `@claim_reply_from` is claimed against the held-bytes
+  # budget while it is decoded and written: the guest's growth claims went
+  # back when the call ended, and the reply is a copy in the node.
+  defp settle({:ok, reply}, lang, opts, context, state, run)
+       when byte_size(reply) >= @claim_reply_from do
+    case Host.claim_held_bytes(byte_size(reply), nil) do
+      {:ok, claim} ->
+        try do
+          decode_settle(reply, lang, opts, context, state, run)
+        after
+          Host.release_held_bytes(claim)
+        end
 
-        {:error, :script_error,
-         "the #{lang.name} module answered what the proxy cannot read: #{message}"}
-
-      decoded ->
-        decoded
-        |> replied(lang, opts, context, state, run)
-        |> with_memory(run)
+      {:error, kind, message} ->
+        warn(lang, context, "answered a reply the node had no room for: #{message}")
+        claim_refused(kind, message, context)
     end
   end
+
+  defp settle({:ok, reply}, lang, opts, context, state, run),
+    do: decode_settle(reply, lang, opts, context, state, run)
 
   defp settle({:error, {:trap, message}}, lang, _opts, context, state, run) do
     text = message |> String.split("\n", parts: 2) |> hd() |> trap_text()
@@ -1380,6 +1404,21 @@ defmodule Alternera.PluginWasmFramework.Language do
 
   defp settle(:memory_limit, lang, opts, context, _state, run),
     do: memory_failure(lang, opts, context, run)
+
+  defp decode_settle(reply, lang, opts, context, state, run) do
+    case Frame.decode_reply(reply) do
+      {:error, message} ->
+        warn(lang, context, "answered what the proxy cannot read: #{message}")
+
+        {:error, :script_error,
+         "the #{lang.name} module answered what the proxy cannot read: #{message}"}
+
+      decoded ->
+        decoded
+        |> replied(lang, opts, context, state, run)
+        |> with_memory(run)
+    end
+  end
 
   # A trap's message as the runtime words it, without its frame list.
   defp trap_text(text) do
@@ -1412,14 +1451,43 @@ defmodule Alternera.PluginWasmFramework.Language do
     |> mark_secret(state.marks, opts)
   end
 
-  defp replied({:failed, type, message, status, _outputs}, _lang, _opts, _context, state, _run) do
-    type = SecretReads.scrub_type(type, state.marks)
-    type = if Error.valid_type?(type), do: type, else: "failed"
+  # A `fail` with a type that is no error type, or a status that is no
+  # HTTP status, is the script's error, as in Script: never coerced to
+  # another type, nor its status dropped.
+  defp replied({:failed, type, message, status, _outputs}, lang, _opts, context, state, _run) do
     message = SecretReads.scrub(message, state.marks)
 
-    if is_integer(status) and status in 100..599,
-      do: {:error, type, message, %{status: status, on_purpose: true}},
-      else: {:error, type, message, %{on_purpose: true}}
+    cond do
+      not Error.valid_type?(type) ->
+        shown =
+          type |> SecretReads.withhold(state.marks) |> inspect(limit: 3, printable_limit: 70)
+
+        failed_fail(
+          lang,
+          context,
+          "the type must be 1 to 64 of a-z 0-9 _ -, starting with a letter or digit, got #{shown}"
+        )
+
+      status != nil and not (is_integer(status) and status in 100..599) ->
+        shown =
+          case status do
+            {:invalid, text} -> text |> SecretReads.withhold(state.marks) |> inspect()
+            n -> Integer.to_string(n)
+          end
+
+        failed_fail(
+          lang,
+          context,
+          "the status must be a whole number from 100 to 599, got #{shown}"
+        )
+
+      status == nil ->
+        {:error, SecretReads.scrub_type(type, state.marks), message, %{on_purpose: true}}
+
+      true ->
+        {:error, SecretReads.scrub_type(type, state.marks), message,
+         %{status: status, on_purpose: true}}
+    end
   end
 
   defp replied({:script_error, message, line, _outputs}, lang, _opts, context, state, _run) do
@@ -1597,6 +1665,11 @@ defmodule Alternera.PluginWasmFramework.Language do
   end
 
   defp after_calls(result, _state), do: result
+
+  defp failed_fail(lang, context, why) do
+    warn(lang, context, "called fail wrongly: #{why}")
+    {:error, :script_error, "fail: #{why}"}
+  end
 
   # A refused claim answered as the application answers its own.
   defp claim_refused(kind, message, context) do

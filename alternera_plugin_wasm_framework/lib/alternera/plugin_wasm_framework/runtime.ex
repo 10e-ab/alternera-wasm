@@ -41,7 +41,9 @@ defmodule Alternera.PluginWasmFramework.Runtime do
       its guest's growth claimed (`claim: true` in its limits) and the
       application's held-bytes budget refused a claim
       (`Plugin.Host.claim_held_bytes/2`; `kind` is `:busy` or `:size`).
-      Only a runtime that sees the guest grow claims (`Runtime.Port`).
+      `Runtime.Port` claims the guest's growth as it happens;
+      `Runtime.Wasmex`, which cannot see it grow, claims the whole limit
+      past the free floor before the guest starts.
 
   A refusal inside the call (the guest's allocator got no memory) is not
   a runtime result: the guest reports it in its reply frame

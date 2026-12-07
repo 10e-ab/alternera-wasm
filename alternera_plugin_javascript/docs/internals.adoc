@@ -91,8 +91,15 @@ sends the bytes `body_read` gave instead of re-encoding the string, so a
 body that is not valid UTF-8 returned unchanged stays unchanged (the
 framework then writes nothing).
 
+`outputs` that is not an object of JSON values (a number, an array, a
+cycle) makes the run `INVALID_RESULT`, as in Lua 5.4; a failure keeps its
+own status and leaves such outputs out. `store.update` answers
+`undefined` for a key it did not find, since the stored value may be
+`false`.
+
 `fail` throws an `Error` carrying a private symbol with the type, message
-and status; a host call's failure throws an `Error` whose `type` is the
+and status, the status as the script gave it, so the framework refuses
+one that is no HTTP status; a host call's failure throws an `Error` whose `type` is the
 host's type and that carries another symbol. `failure` reads them back:
 `FAILED`, `HOST_ERROR`, otherwise `SCRIPT_ERROR` with the line from the
 error's stack (`script:N`), none for a thrown value that is no `Error`.

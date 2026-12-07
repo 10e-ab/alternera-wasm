@@ -77,7 +77,7 @@ pub fn put(store: impl Put, key: &str, value: &Value, opts: PutOptions) -> Resul
 }
 
 /// Updates the value under `key` in place, with the Script step's options
-/// (`mode` replace, increment, append...; `value`, `by`,
+/// (`mode` replace, increment or merge; `value`, `by`,
 /// `create_if_missing`, `initial`, `ttl`): the new value, or None when
 /// the key holds nothing and `create_if_missing` is off.
 pub fn update(store: impl Update, key: &str, opts: &Value) -> Result<Option<Value>, HostError> {

@@ -34,7 +34,7 @@ step.
 The source is the body of a function, at most 64 KiB: `return` gives
 the result, and an early `return` in a branch works. It is compiled
 when you save, and a syntax error refuses the step with its line
-(`JavaScript does not compile: line 3: SyntaxError: …`). The editor
+(`source does not compile: line 3: SyntaxError: …`). The editor
 checks the source as you type and marks the line under the source and
 in its margin. **Format** lays the source out in the usual JavaScript
 style. **Find in script** marks every match of what you type, as in the
@@ -72,7 +72,7 @@ The same globals as a Lua script, as plain objects:
 | `res` | On a response step, the response: `res.headers`, `res.status`, `res.body`, `res.content_type`. `null` on a request step |
 | `vars`, `context`, `steps`, `input` | As in [Script](plugin-script.md#what-a-script-reads) |
 | `err` | In a catch or On error, the error being handled (`err.type`, `err.message`, `err.status`) |
-| `outputs` | An empty object: each name the script sets (`outputs.order_id = 42`) is a named value its **To** rows write |
+| `outputs` | An empty object: each name the script sets (`outputs.order_id = 42`) is a named value its **To** rows write. Set to anything but an object of names to JSON values, the run fails with `invalid_result` |
 
 A body is a string: the bytes the proxy holds, decoded as UTF-8. It is
 read when the script first reads `req.body` or `res.body`, not before.
@@ -119,12 +119,12 @@ step's Policy), failing with `timeout`; an endless loop ends there.
 |----------|--------------|
 | `store.get(store, key, fallback)` | The value, or `fallback` (`null` without one) when missing |
 | `store.put(store, key, value, opts)` | `true`; `false` when `{ if_absent: true }` found the key there. `opts.ttl` in seconds |
-| `store.update(store, key, opts)` | The new value; `false` when the key is missing and `create_if_missing` is not set. `opts` as the Store step's (`mode`, `by`, `value`, `initial`) |
+| `store.update(store, key, opts)` | The new value; `undefined` when the key is missing and `create_if_missing` is not set (a stored value may be `false`, never `undefined`). `opts` as the Store step's (`mode`, `by`, `value`, `initial`) |
 | `store.delete(store, key)` | Whether a key was deleted |
 | `store.list(store, opts)` | `{ entries, more }`: `entries` a list of `{ key, value, age }`, `more` true when more matched than `opts.limit` took (100 by default, at most 1000); `opts.prefix` |
 | `tenant.var("NAME")`, `tenant.secret("NAME")` | As in [Script](plugin-script.md#what-a-script-reads): a plain variable's value, a secret's reference |
 | `pipeline.call("name", inputs)` | Runs another pipeline of the tenant and returns its result; `req`, `res` and `vars` are then what it left, its body included |
-| `fail(type, message, status)` | Ends the script and fails the step with that error, as a [Fail](plugin-fail.md) step does |
+| `fail(type, message, status)` | Ends the script and fails the step with that error, as a [Fail](plugin-fail.md) step does. `type` is 1 to 64 of `a-z 0-9 _ -`, `status` a whole number from 100 to 599 or left out; anything else fails the step with `script_error` |
 | `log(...)`, `console.log/info/warn/error(...)` | Writes a line of at most 1 KiB to the proxy's log, at most 50 a run |
 
 The store functions have the [Store step's](caching-and-store.md)

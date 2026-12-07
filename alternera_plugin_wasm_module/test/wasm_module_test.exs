@@ -238,7 +238,7 @@ defmodule Alternera.Plugins.WasmModuleTest do
 
     test "a configuration that is not a mapping is refused on save with its line" do
       assert {:error, [message]} = WasmModule.init(json_settings("{\n  \"a\": 1\n}"))
-      assert message =~ "WebAssembly module configuration is refused: line 2"
+      assert message =~ "source is refused by the module: line 2"
     end
 
     test "an empty configuration is refused by the module" do
@@ -251,7 +251,7 @@ defmodule Alternera.Plugins.WasmModuleTest do
     test "a save refuses a declared parameter left unbound, naming it" do
       settings = params_settings(%{"do" => "log"}) |> Map.delete("bindings")
       assert {:error, messages} = WasmModule.init(settings)
-      assert "WebAssembly module: Store parameter sessions is not bound to a store" in messages
+      assert "Store parameter sessions is not bound to a store" in messages
       assert Enum.any?(messages, &(&1 =~ "Secret parameter api_key"))
     end
 

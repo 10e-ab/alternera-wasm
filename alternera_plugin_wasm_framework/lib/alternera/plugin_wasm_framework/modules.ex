@@ -7,10 +7,14 @@ defmodule Alternera.PluginWasmFramework.Modules do
   not on the first request. A call finds its module by digest
   (`fetch/1`); a module not loaded yet is compiled then, once.
 
-  A digest's entry is never replaced: a new build of a language is a new
-  file with a new digest. `load/2` also remembers the entry by path, so a
-  step's call does not read and hash the file each time; a file replaced
-  in place is picked up when the node restarts. Two processes that miss at
+  A new build of a language is a new file with a new digest. A digest's
+  entry is replaced only when its runtime no longer holds what it
+  prepared (`usable?/1`: `Runtime.Port`'s compiled file, removed from
+  under the node by a cleaner of the temporary directory): the next
+  `load/2` or `prepare/2` compiles it again, and preloads it again.
+  `load/2` also remembers the entry by path, so a step's call does not
+  read and hash the file each time; a file replaced in place is picked up
+  when the node restarts. Two processes that miss at
   the same moment compile once: the second waits for the first's entry.
   """
 
@@ -31,8 +35,21 @@ defmodule Alternera.PluginWasmFramework.Modules do
     # its entry without reading or hashing the file again.
     case :persistent_term.get({__MODULE__, :path, runtime, path}, nil) do
       nil -> read(path, runtime)
-      entry -> {:ok, entry}
+      entry -> if usable?(entry), do: {:ok, entry}, else: read(path, runtime)
     end
+  end
+
+  @doc """
+  Whether the runtime still holds what it prepared for `entry`
+  (`Runtime` implementations with an `available?/1`; others always do).
+  """
+  @spec usable?(t()) :: boolean()
+  def usable?(%{runtime: runtime, prepared: prepared}) do
+    Code.ensure_loaded?(runtime)
+
+    if function_exported?(runtime, :available?, 1),
+      do: runtime.available?(prepared),
+      else: true
   end
 
   defp read(path, runtime) do
@@ -57,7 +74,7 @@ defmodule Alternera.PluginWasmFramework.Modules do
   def prepare(wasm, runtime \\ Runtime.impl()) when is_binary(wasm) do
     digest = digest(wasm)
 
-    case :persistent_term.get(key(runtime, digest), nil) do
+    case usable_entry(runtime, digest) do
       nil ->
         :global.trans(
           {key(runtime, digest), self()},
@@ -73,9 +90,28 @@ defmodule Alternera.PluginWasmFramework.Modules do
   # Under the digest's lock: a process that waited on another's compile
   # finds its entry instead of compiling again.
   defp compile_once(wasm, digest, runtime) do
-    case :persistent_term.get(key(runtime, digest), nil) do
+    case usable_entry(runtime, digest) do
       nil -> compile(wasm, digest, runtime)
       entry -> {:ok, entry}
+    end
+  end
+
+  defp usable_entry(runtime, digest) do
+    case :persistent_term.get(key(runtime, digest), nil) do
+      nil ->
+        nil
+
+      entry ->
+        if usable?(entry) do
+          entry
+        else
+          Logger.warning(
+            "The compiled form of language module #{String.slice(digest, 0, 12)} is gone; " <>
+              "compiling it again"
+          )
+
+          nil
+        end
     end
   end
 

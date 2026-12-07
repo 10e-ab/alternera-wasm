@@ -121,8 +121,11 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
   ## Checks
 
   Every change of the settings is checked at once with
-  `Language.load_step/2`, which checks them all without compiling the
-  source. A changed source is also compiled, off the LiveView
+  `Language.errors/2`, which checks them all without compiling the
+  source and answers each error at its key in the settings
+  (`Alternera.Plugin.SettingError`); the editor shows each at its field
+  by that key (the memory limit, the module, a binding's row, a To row,
+  else under the source). A changed source is also compiled, off the LiveView
   (`start_async(:check_source, …)` running `Language.check/2`), and so is
   the source a step opens with and one the pipeline editor replaces
   (which reaches the code editor as the `"lua_editor:set"` event); a
@@ -153,10 +156,11 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
   require Phoenix.LiveView
 
   alias Alternera.Plugin.Editor.LocationPicker
+  alias Alternera.Plugin.Editor.RowErrors
   alias Alternera.Plugin.Editor.TargetList
   alias Alternera.Plugin.Provisional.Files
   alias Alternera.Plugin.Secret
-  alias Alternera.Plugin.Targets
+  alias Alternera.Plugin.SettingError
   alias Alternera.PluginWasmFramework.Language
   alias Alternera.PluginWasmFramework.MemoryLimit
   alias Alternera.PluginWasmFramework.Upload
@@ -249,7 +253,7 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
   ## Checks
 
   # The settings as they stand, checked without compiling the source
-  # (`Language.load_step/2`), when they changed since the last check.
+  # (`Language.errors/2`), when they changed since the last check.
   defp recheck(socket, lang) do
     settings = settings(socket.assigns.settings)
 
@@ -261,23 +265,25 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
   end
 
   @doc """
-  What `Language.load_step/2` refuses in `settings`, nil for nothing:
-  the editor's check of the settings as they are edited.
+  What `Language.load_step/2` refuses in `settings`, each at its key
+  (`Language.errors/2`), nil for nothing: the editor's check of the
+  settings as they are edited.
   """
-  @spec check(Language.t(), map()) :: [String.t()] | nil
+  @spec check(Language.t(), map()) :: [SettingError.t()] | nil
   def check(%Language{} = lang, settings) do
-    case Language.load_step(lang, settings) do
-      {:ok, _opts, _warnings} ->
+    case Language.errors(lang, settings) do
+      [] ->
         nil
 
       # Shown to the user under the field as they type; not a fault of
       # the system, so debug, not a warning per keystroke.
-      {:error, messages} ->
+      errors ->
         Logger.debug(
-          "#{lang.name} editor: the settings as edited are refused: #{Enum.join(messages, "; ")}"
+          "#{lang.name} editor: the settings as edited are refused: " <>
+            Enum.map_join(errors, "; ", &Language.message(lang, &1))
         )
 
-        messages
+        errors
     end
   end
 
@@ -326,11 +332,6 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
 
   defp compile_key(_lang, settings), do: source_of(settings)
 
-  defp compile_words(%Language{step_module?: true} = lang, message),
-    do: "#{lang.name} configuration is refused: #{message}"
-
-  defp compile_words(lang, message), do: "#{lang.name} does not compile: #{message}"
-
   @doc "The LiveComponent's `handle_async/3`: a compile check's result."
   def handle_async(%Language{} = lang, :check_source, result, socket) do
     current = compile_key(lang, socket.assigns.settings)
@@ -340,14 +341,16 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
         {:noreply, assign(socket, :compile, nil)}
 
       {:ok, {^current, {:error, messages}}} ->
-        {:noreply, assign(socket, :compile, Enum.map(messages, &compile_words(lang, &1)))}
+        {:noreply, assign(socket, :compile, Language.source_errors(lang, messages))}
 
       {:ok, {_older, _outcome}} ->
         {:noreply, socket}
 
       {:exit, reason} ->
         Logger.error("#{lang.name} editor: the source check crashed: #{inspect(reason)}")
-        {:noreply, assign(socket, :compile, ["The source could not be checked."])}
+
+        {:noreply,
+         assign(socket, :compile, [SettingError.new(["source"], "source could not be checked")])}
     end
   end
 
@@ -1069,75 +1072,10 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
 
   ## Messages
 
-  # A message about the memory limit: "<Name> Memory limit: …" as the
-  # framework words it, or with a colon after the name, or bare.
-  defp memory_message?(lang, message),
-    do: Regex.match?(~r/^(?:#{Regex.escape(lang.name)}:? )?Memory limit:/, to_string(message))
-
-  defp memory_words(lang, message),
-    do: Regex.replace(~r/^#{Regex.escape(lang.name)}:? (?=Memory limit:)/, to_string(message), "")
-
-  # A message about the step's module: none set, its shape, or the file
-  # it pins. Only a step-module language has any.
-  defp module_message?(%Language{step_module?: true} = lang, message) do
-    name = Regex.escape(lang.name)
-
-    Regex.match?(
-      ~r/^#{name}(?: needs a module| module\b|: the module is still being compiled)/,
-      to_string(message)
-    )
-  end
-
-  defp module_message?(_lang, _message), do: false
-
-  # A message about the bindings: their shape, or a parameter's.
-  defp binding_message?(%Language{step_module?: true} = lang, message) do
-    name = Regex.escape(lang.name)
-
-    Regex.match?(
-      ~r/^#{name}:? (?:bindings\b|(?:Store|Pipeline|Variable|Secret) parameter )/,
-      to_string(message)
-    )
-  end
-
-  defp binding_message?(_lang, _message), do: false
-
-  # A binding message in the section's words, and the parameter it names
-  # (`{kind, name}`), nil for none.
-  defp binding_words(lang, message) do
-    text = Regex.replace(~r/^#{Regex.escape(lang.name)}:? /, to_string(message), "")
-
-    param =
-      case Regex.run(~r/^(Store|Pipeline|Variable|Secret) parameter (\S+) /, text) do
-        [_all, label, name] -> {kind_of_label(label), name}
-        nil -> nil
-      end
-
-    {param, text}
-  end
-
-  defp kind_of_label("Store"), do: "stores"
-  defp kind_of_label("Pipeline"), do: "pipelines"
-  defp kind_of_label("Variable"), do: "variables"
-  defp kind_of_label("Secret"), do: "secrets"
-
-  # The To list's own messages: a row's (`Targets.row_error/1`), the
-  # single target's, the one Result row's, or one about the quoted
-  # `"targets"` / `"target"` keys.
-  defp to_message?(lang, message) do
-    name = Regex.escape(lang.name)
-
-    Targets.row_error(message) != nil or
-      Regex.match?(
-        ~r/^(?:#{name} target: |#{name}: the returned value goes|(?:#{name}: )?.*"targets?")/,
-        to_string(message)
-      )
-  end
-
-  defp to_words(lang, message, rows) do
+  # A To row's error in the section's words: "To row 2" and "row 2" as the
+  # row it is (the returned value, a named value).
+  defp to_words(message, rows) do
     message
-    |> to_string()
-    |> String.replace_prefix("#{lang.name}: ", "")
     |> then(
       &Regex.replace(~r/^To row (\d+)(?: \([^)]*\))?: /, &1, fn _all, at ->
         row_label(rows, at) <> ": "
@@ -1184,12 +1122,17 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
     settings = settings(assigns.settings)
     rows = rows(settings)
 
-    {messages, {memory_messages, module_messages, binding_messages, to_messages, source_messages}} =
-      split_messages(lang, assigns)
+    {memory_errors, module_errors, binding_errors, to_errors, other_errors} =
+      split_errors(lang, assigns, settings)
 
-    # A row's own messages go to its picker; the rest stay under the list.
+    # A row's own errors go to its picker; the rest stay under the list.
     {row_errors, to_messages} =
-      TargetList.row_errors(to_messages, length(rows), &to_words(lang, &1, rows))
+      RowErrors.split_keyed(to_errors, [], "targets", "To row", length(rows), &to_words(&1, rows))
+
+    messages =
+      if assigns.errors != [],
+        do: assigns.errors,
+        else: Enum.map(other_errors ++ to_errors, &Language.message(lang, &1))
 
     reads_body? = reads_body?(settings)
     memory_mode = memory_mode(settings)
@@ -1206,11 +1149,10 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
         rows: rows,
         result_at: Enum.find_index(rows, &result_row?/1),
         named: for({row, at} <- Enum.with_index(rows), not result_row?(row), do: {row, at}),
-        to_messages: Enum.map(to_messages, &to_words(lang, &1, rows)),
+        to_messages: Enum.map(to_messages, &to_words(&1, rows)),
         row_errors: row_errors,
-        step_messages: messages,
-        memory_messages: Enum.map(memory_messages, &memory_words(lang, &1)),
-        source_messages: source_messages,
+        memory_messages: Enum.map(memory_errors, & &1.message),
+        source_messages: Enum.map(other_errors, &Language.message(lang, &1)),
         outputs: outputs(),
         max_kib: div(Language.max_source_bytes(), 1024),
         location_hints:
@@ -1231,7 +1173,7 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
         diagnostics: diagnostics(messages),
         noun: if(lang.step_module?, do: "module", else: "script")
       )
-      |> assign_module(lang, settings, module_messages, binding_messages)
+      |> assign_module(lang, settings, module_errors, binding_errors)
 
     ~H"""
     <div id={@id} data-step-editor="language" class="space-y-2">
@@ -1394,7 +1336,6 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
             named={@named}
             messages={@to_messages}
             row_errors={@row_errors}
-            step_errors={@step_messages}
             outputs={@outputs}
             direction={@direction}
             hints={@location_hints}
@@ -1507,29 +1448,51 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
     """
   end
 
-  # The messages by where they stand: the memory limit, the module, its
-  # bindings, the To rows and the source.
-  defp split_messages(lang, assigns) do
-    checked = (assigns.check || []) ++ (assigns.compile || [])
-    messages = if assigns.errors != [], do: assigns.errors, else: checked
-    {memory_messages, rest} = Enum.split_with(messages, &memory_message?(lang, &1))
-    {module_messages, rest} = Enum.split_with(rest, &module_message?(lang, &1))
-    {binding_messages, rest} = Enum.split_with(rest, &binding_message?(lang, &1))
-    {to_messages, source_messages} = Enum.split_with(rest, &to_message?(lang, &1))
+  # The errors by where they stand, by key: the memory limit, the module,
+  # its bindings, the To list, and the rest (the source's among them).
+  defp split_errors(lang, assigns, settings) do
+    errors =
+      (assigns.check || []) ++
+        (assigns.compile || []) ++ saved_binding_errors(lang, assigns, settings)
 
-    # Before a save, a step without a module shows the drop zone, not the
-    # check's "needs a module".
-    module_messages =
+    {memory, rest} = Enum.split_with(errors, &SettingError.at?(&1, ["memory_limit"]))
+    {module, rest} = Enum.split_with(rest, &SettingError.at?(&1, ["module"]))
+    {bindings, rest} = Enum.split_with(rest, &SettingError.at?(&1, ["bindings"]))
+
+    {to, rest} =
+      Enum.split_with(
+        rest,
+        &(SettingError.at?(&1, ["targets"]) or SettingError.at?(&1, ["target"]))
+      )
+
+    # Before a save, a step without a module shows the drop zone, not
+    # that the module is required.
+    module =
       if assigns.errors == [],
-        do: Enum.reject(module_messages, &String.starts_with?(&1, "#{lang.name} needs a module")),
-        else: module_messages
+        do: Enum.reject(module, &(&1.key == ["module"] and &1.rule == :required)),
+        else: module
 
-    {messages, {memory_messages, module_messages, binding_messages, to_messages, source_messages}}
+    {memory, module, bindings, to, rest}
   end
+
+  # After a refused save, the bindings checked against the declaration of
+  # the module this node knows: the save's own check, which the editor's
+  # check as the settings are edited leaves to it.
+  defp saved_binding_errors(%Language{step_module?: true}, %{errors: [_ | _]} = assigns, settings) do
+    with hex when is_binary(hex) <- module_hex(settings),
+         %{uses: %Uses{} = uses} <- Map.get(assigns.module_meta || %{}, hex),
+         {:ok, bindings} <- Uses.bindings(settings["bindings"]) do
+      Language.binding_errors(uses, bindings)
+    else
+      _unknown -> []
+    end
+  end
+
+  defp saved_binding_errors(_lang, _assigns, _settings), do: []
 
   # What the module section shows: the upload, the pinned module's card
   # and its parameters with their pickers.
-  defp assign_module(assigns, %Language{step_module?: true} = lang, settings, messages, bindings) do
+  defp assign_module(assigns, %Language{step_module?: true} = lang, settings, errors, bindings) do
     hex = module_hex(settings)
     meta = hex && Map.get(assigns.module_meta || %{}, hex)
     uses = meta && meta.uses
@@ -1539,14 +1502,17 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
       for {kind, name, _ops} <- if(uses, do: Uses.params(uses), else: []),
           do: {Atom.to_string(kind), name}
 
-    # A message naming a parameter with a row stands under it; the rest
+    # An error at a declared parameter stands under its row; the rest
     # (one the module does not declare, the bindings' shape) under the list.
-    {row_messages, other_messages} =
-      bindings
-      |> Enum.map(&binding_words(lang, &1))
-      |> Enum.split_with(fn {param, _text} -> param in declared end)
+    {row_errors, other_errors} =
+      Enum.split_with(bindings, fn
+        %SettingError{key: ["bindings", kind, name]} -> {kind, name} in declared
+        _other -> false
+      end)
 
-    row_messages = Enum.group_by(row_messages, &elem(&1, 0), &elem(&1, 1))
+    row_messages =
+      Enum.group_by(row_errors, fn %{key: [_, kind, name]} -> {kind, name} end, & &1.message)
+
     params = binding_rows(uses, bound, row_messages, assigns)
 
     assign(assigns, :module, %{
@@ -1563,8 +1529,8 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
       checking: assigns.module_checking,
       error: assigns.module_error,
       stored: assigns[:stored_modules],
-      messages: messages,
-      binding_messages: Enum.map(other_messages, &elem(&1, 1)),
+      messages: Enum.map(errors, & &1.message),
+      binding_messages: Enum.map(other_errors, & &1.message),
       max_bytes: lang.plugin.upload_settings().max_bytes,
       myself: assigns.myself
     })
@@ -2071,11 +2037,6 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
     doc: "a row's save error by its place, shown at its picker"
   )
 
-  attr(:step_errors, :list,
-    default: [],
-    doc: "the step's messages, for a picker to find its place in"
-  )
-
   attr(:outputs, :list, required: true)
   attr(:direction, :string, required: true)
   attr(:hints, :map, required: true)
@@ -2125,7 +2086,6 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
               side={@direction}
               settings={%{"target" => @result_row["to"]}}
               error={@row_errors[@result_at]}
-              errors={@step_errors}
               paths={false}
               hints={@hints}
               target={@myself}
@@ -2198,7 +2158,6 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
               side={@direction}
               settings={%{"target" => row["to"]}}
               error={@row_errors[at]}
-              errors={@step_errors}
               hints={@hints}
               target={@myself}
               input_class={@input_class}

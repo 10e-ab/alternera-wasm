@@ -34,7 +34,6 @@
   const getPrototypeOf = Object.getPrototypeOf;
   const ObjectProto = Object.prototype;
   const ErrorCtor = Error;
-  const isInteger = Number.isInteger;
   const StringCtor = String;
   const isArray = Array.isArray;
   const exec = RegExp.prototype.exec;
@@ -131,9 +130,11 @@
     put(name, key, value, opts) {
       return host("store.put", [name, key, value, opts])[0];
     },
-    // The new value, or false when the key is missing and not created.
+    // The new value, or undefined when the key is missing and not
+    // created: a stored value may itself be false, never undefined.
     update(name, key, opts) {
-      return host("store.update", [name, key, opts])[0];
+      const answer = host("store.update", [name, key, opts]);
+      return answer.length > 1 && answer[0] === false ? undefined : answer[0];
     },
     delete(name, key) {
       return host("store.delete", [name, key])[0];
@@ -175,7 +176,8 @@
       value: {
         type: text(type),
         message: message === undefined || message === null ? "" : text(message),
-        status: isInteger(status) && status > 0 ? text(status) : ""
+        // As given: the step refuses a status that is no HTTP status.
+        status: status === undefined || status === null ? "" : text(status)
       }
     });
     throw error;
@@ -185,15 +187,23 @@
     host("log", [call.call(join, call.call(map, arguments, text), " ")]);
   }
 
+  const outputsHint = "outputs must be an object of names to values";
+
+  // The `outputs` object as JSON, "" for none; for outputs that cannot be
+  // a step's named values, [why] (a run then fails invalid_result, as in
+  // Lua 5.4).
   function outputsJson() {
     const value = global.outputs;
-    if (value === null || typeof value !== "object" || isArray(value)) return "";
-    if (keys(value).length === 0) return "";
+    if (value === undefined || value === null) return "";
+    if (typeof value !== "object" || isArray(value)) return [outputsHint];
+    let json;
     try {
-      return stringify(value) || "";
-    } catch (_error) {
-      return "";
+      json = stringify(value);
+    } catch (error) {
+      return ["outputs: " + errorText(error)];
     }
+    if (typeof json !== "string" || json[0] !== "{") return [outputsHint];
+    return json === "{}" ? "" : json;
   }
 
   function lineOf(error) {
@@ -219,7 +229,9 @@
   }
 
   function failure(error) {
-    const outputs = outputsJson();
+    // A failure keeps its own reason: outputs that cannot be sent are left out.
+    let outputs = outputsJson();
+    if (typeof outputs !== "string") outputs = "";
     if (error !== null && typeof error === "object") {
       const failed = error[kFail];
       if (failed) return [FAILED, 0, failed.type, failed.message, failed.status, outputs];
@@ -246,6 +258,7 @@
 
   function finish(result, mode) {
     const outputs = outputsJson();
+    if (typeof outputs !== "string") return [INVALID_RESULT, 0, outputs[0], "", "", ""];
     if (result === undefined || result === null) {
       return [NOTHING, 0, "", "", "", outputs];
     }

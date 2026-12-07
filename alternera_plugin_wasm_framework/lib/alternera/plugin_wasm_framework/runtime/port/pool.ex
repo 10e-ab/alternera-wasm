@@ -17,7 +17,15 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
 
   A parked guest, one waiting on a `pipeline.call`, keeps its process:
   `port_max` therefore bounds how many language steps are in flight on
-  the node, parked ones included, not only how many run. A nested call
+  the node, parked ones included, not only how many run. So that one
+  tenant's slow or parked calls cannot hold every process while other
+  tenants' calls time out, checkout is shared between tenants as the
+  slots are (`PluginWasmFramework.Slots`): a free process goes to the
+  waiting call whose tenant holds the fewest, then to the one that waited
+  longest, and one tenant holds at most `port_tenant_max` processes
+  (three quarters of `port_max`, at least one; a call that names no
+  tenant counts under `nil`). A tenant's call over that waits for one of
+  its own to end, even with processes idle. A nested call
   made while its caller's holder is parked in a host call runs on that
   holder's port (`held_port/0`), so one request holds one process
   whatever its depth.
@@ -59,6 +67,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
 
   The application env keys, with their defaults: `port_min` (the slot
   limit, `Slots.limit/0`), `port_max` (four times `port_min`),
+  `port_tenant_max` (three quarters of `port_max`, at least one),
   `port_idle_ms` (60,000), `port_max_calls` (100,000), `port_max_rss_mib`
   (512).
 
@@ -102,13 +111,14 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
 
   @doc """
   A process for the calling process, which becomes its port's owner,
-  waiting until `deadline` (monotonic ms). `:busy` when none came in time;
-  `{:error, reason}` when the runtime is unavailable.
+  running for `tenant`, waiting until `deadline` (monotonic ms). `:busy`
+  when none came in time; `{:error, reason}` when the runtime is
+  unavailable.
   """
-  @spec checkout(integer()) :: {:ok, lease()} | :busy | {:error, String.t()}
-  def checkout(deadline) do
+  @spec checkout(integer(), term()) :: {:ok, lease()} | :busy | {:error, String.t()}
+  def checkout(deadline, tenant \\ nil) do
     ref = make_ref()
-    GenServer.cast(__MODULE__, {:checkout, ref, self()})
+    GenServer.cast(__MODULE__, {:checkout, ref, self(), tenant})
 
     receive do
       {^ref, reply} -> reply
@@ -293,17 +303,18 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   end
 
   @impl GenServer
-  def handle_cast({:checkout, ref, pid}, %{unavailable: reason} = state) when reason != nil do
+  def handle_cast({:checkout, ref, pid, _tenant}, %{unavailable: reason} = state)
+      when reason != nil do
     send(pid, {ref, {:error, reason}})
     {:noreply, state}
   end
 
-  def handle_cast({:checkout, ref, pid}, state) do
+  def handle_cast({:checkout, ref, pid, tenant}, state) do
     watcher = Process.monitor(pid)
 
     state = %{
       state
-      | waiting: :queue.in({ref, pid}, state.waiting),
+      | waiting: :queue.in({ref, pid, tenant}, state.waiting),
         watchers: Map.put(state.watchers, ref, watcher)
     }
 
@@ -313,7 +324,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   def handle_cast({:checkin, port}, state) do
     case Map.fetch(state.ports, port) do
       {:ok, entry} ->
-        entry = %{entry | holder: nil, calls: entry.calls + 1, idle_since: now()}
+        entry = %{entry | holder: nil, tenant: nil, calls: entry.calls + 1, idle_since: now()}
         state = put_in(state.ports[port], entry)
 
         if entry.calls >= setting(:port_max_calls, 100_000),
@@ -360,7 +371,16 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   @impl GenServer
   def handle_info({:started, port, os_pid, ms}, state) do
     monitor = Port.monitor(port)
-    entry = %{os_pid: os_pid, monitor: monitor, holder: nil, calls: 0, idle_since: now()}
+
+    entry = %{
+      os_pid: os_pid,
+      monitor: monitor,
+      holder: nil,
+      tenant: nil,
+      calls: 0,
+      idle_since: now()
+    }
+
     :telemetry.execute([:alternera, :wasm_port, :start], %{duration_ms: ms}, %{})
     # A start that worked ends the backoff another one's failure began.
     if state.retry, do: Process.cancel_timer(state.retry)
@@ -388,7 +408,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
         message =
           "the WebAssembly host is unavailable after #{failures} failed starts: #{reason}"
 
-        for {ref, pid} <- :queue.to_list(state.waiting), do: send(pid, {ref, {:error, message}})
+        for {ref, pid, _tenant} <- :queue.to_list(state.waiting),
+            do: send(pid, {ref, {:error, message}})
+
         Enum.each(state.watchers, fn {_ref, watcher} -> Process.demonitor(watcher, [:flush]) end)
         %{state | unavailable: message, waiting: :queue.new(), watchers: %{}}
       else
@@ -488,31 +510,72 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   defp serve_waiting(%{idle: []} = state), do: state
 
   defp serve_waiting(%{idle: [port | idle]} = state) do
-    case :queue.out(state.waiting) do
-      {:empty, _queue} ->
+    case next_waiter(state) do
+      nil ->
         state
 
-      {{:value, {ref, pid}}, waiting} ->
+      {ref, pid, tenant} = waiter ->
         {watcher, watchers} = Map.pop(state.watchers, ref)
         if watcher, do: Process.demonitor(watcher, [:flush])
+        waiting = :queue.filter(&(&1 != waiter), state.waiting)
         state = %{state | waiting: waiting, watchers: watchers, idle: idle}
 
         case grant(port, pid) do
           :ok ->
-            entry = state.ports[port]
+            entry = %{state.ports[port] | holder: pid, tenant: tenant}
             send(pid, {ref, {:ok, %{port: port, os_pid: entry.os_pid, pool: self()}}})
-            serve_waiting(put_in(state.ports[port].holder, pid))
+            serve_waiting(put_in(state.ports[port], entry))
 
           :closed ->
             # Closed while idle: its monitor will say so. The waiter goes
             # back to the front.
             serve_waiting(%{
               state
-              | waiting: :queue.in_r({ref, pid}, state.waiting),
+              | waiting: :queue.in_r(waiter, state.waiting),
                 watchers: Map.put(state.watchers, ref, Process.monitor(pid))
             })
         end
     end
+  end
+
+  # The waiter a free process goes to: of the tenants under their limit,
+  # the one holding the fewest, and its call that waited longest.
+  defp next_waiter(state) do
+    held = held_by_tenant(state)
+    limit = port_tenant_max()
+
+    state.waiting
+    |> :queue.to_list()
+    |> Enum.with_index()
+    |> Enum.filter(fn {{_ref, _pid, tenant}, _n} -> Map.get(held, tenant, 0) < limit end)
+    |> Enum.min_by(fn {{_ref, _pid, tenant}, n} -> {Map.get(held, tenant, 0), n} end, fn ->
+      nil
+    end)
+    |> case do
+      nil -> nil
+      {waiter, _n} -> waiter
+    end
+  end
+
+  defp held_by_tenant(state) do
+    Enum.reduce(state.ports, %{}, fn
+      {_port, %{holder: nil}}, acc -> acc
+      {_port, %{tenant: tenant}}, acc -> Map.update(acc, tenant, 1, &(&1 + 1))
+    end)
+  end
+
+  # The waiting calls a new process could serve: per tenant, no more than
+  # its limit leaves room for.
+  defp servable_waiting(state) do
+    held = held_by_tenant(state)
+    limit = port_tenant_max()
+
+    state.waiting
+    |> :queue.to_list()
+    |> Enum.frequencies_by(fn {_ref, _pid, tenant} -> tenant end)
+    |> Enum.reduce(0, fn {tenant, n}, acc ->
+      acc + min(n, max(limit - Map.get(held, tenant, 0), 0))
+    end)
   end
 
   defp grant(port, pid) do
@@ -526,7 +589,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   defp forget_waiter(state, ref) do
     {watcher, watchers} = Map.pop(state.watchers, ref)
     if watcher, do: Process.demonitor(watcher, [:flush])
-    waiting = :queue.filter(fn {r, _pid} -> r != ref end, state.waiting)
+    waiting = :queue.filter(fn {r, _pid, _tenant} -> r != ref end, state.waiting)
     %{state | waiting: waiting, watchers: watchers}
   end
 
@@ -540,7 +603,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   defp grow(state, why) do
     total = map_size(state.ports) + state.starting
     min = if state.warm?, do: port_min(), else: 0
-    want_for_waiting = :queue.len(state.waiting) - length(state.idle) - state.starting
+    want_for_waiting = servable_waiting(state) - length(state.idle) - state.starting
     # An unavailable runtime has no waiting calls to grow for: its retry
     # tries one start anyway, or it would never come back.
     probe = if why == :retry and state.unavailable != nil, do: 1 - total, else: 0
@@ -726,11 +789,25 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
     end
   end
 
+  # A shipped module whose compiled file is gone (a cleaner of the
+  # temporary directory) is left out rather than failing the start: every
+  # start would fail, and five in a row take the runtime down for every
+  # module. Its next use compiles it again (`Modules.usable?/1`) and
+  # preloads the new file.
   defp load_all(port, preloads) do
     Enum.reduce_while(preloads, :ok, fn module, :ok ->
-      case Protocol.load_into(port, module.raw, true, module.path) do
-        :ok -> {:cont, :ok}
-        {_error, reason} -> {:halt, {:error, "could not load a shipped module: #{reason}"}}
+      if File.regular?(module.path) do
+        case Protocol.load_into(port, module.raw, true, module.path) do
+          :ok -> {:cont, :ok}
+          {_error, reason} -> {:halt, {:error, "could not load a shipped module: #{reason}"}}
+        end
+      else
+        Logger.warning(
+          "The compiled file of module #{module.digest} is gone; a host process starts " <>
+            "without it, and its next use compiles it again"
+        )
+
+        {:cont, :ok}
       end
     end)
   end
@@ -827,6 +904,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
 
   defp port_min, do: setting(:port_min, Slots.limit())
   defp port_max, do: max(setting(:port_max, 4 * port_min()), 1)
+
+  defp port_tenant_max,
+    do: max(setting(:port_tenant_max, port_max() - div(port_max(), 4)), 1)
 
   defp setting(key, default) do
     case Application.get_env(:alternera_plugin_wasm_framework, key) do

@@ -50,8 +50,16 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
   step binds and refuses what the module did not declare (`not_declared`)
   or the step did not bind (`not_bound`), before anything is read.
 
+  An operation name over 64 bytes or an argument over 8 MiB
+  (`Frame.host_call_within_caps/2`) is refused with `argument_too_large`
+  before it is read; the runtimes refuse it before it leaves guest memory.
+  An argument of 64 KiB or more is claimed against the held-bytes budget
+  (`Plugin.Host.claim_held_bytes/2`) while it is decoded and served; a
+  refusal is an error of the type `Plugin.Host.claim_refusal/2` gives.
+
   `log` writes the message, scrubbed of what the run read from secret
-  stores and cut to 1024 bytes, to the proxy's log at info with the
+  stores, cut to 1024 bytes and with its control characters escaped (a
+  script cannot forge a log line), to the proxy's log at info with the
   tenant, pipeline and step; at most 50 lines a run, the rest are
   dropped and counted. It is the guest's only way out: its standard
   streams go nowhere (both runtimes give it an empty WASI context).
@@ -60,15 +68,18 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
   require Logger
 
   alias Alternera.Plugin.Body
+  alias Alternera.Plugin.Host
   alias Alternera.Plugin.Provisional.Calls
   alias Alternera.Plugin.Provisional.Reads
   alias Alternera.Plugin.Provisional.SecretReads
   alias Alternera.Plugin.Provisional.Store
+  alias Alternera.PluginWasmFramework.Frame
   alias Alternera.PluginWasmFramework.Uses
 
   @max_log_bytes 1024
   @max_log_lines 50
   @max_list 1000
+  @claim_arg_from 65_536
 
   defstruct access: nil,
             tenant_vars: nil,
@@ -85,6 +96,7 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
             logged: 0,
             dropped_logs: 0,
             files: %{},
+            files_key: nil,
             uses: nil
 
   @typedoc """
@@ -101,12 +113,25 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
 
   @doc "The host state for one run."
   @spec new(keyword()) :: t()
-  def new(fields), do: struct!(__MODULE__, fields)
+  def new(fields), do: struct!(__MODULE__, Keyword.put_new(fields, :files_key, make_ref()))
 
   @doc "Serves `op` with its JSON `arg` (`Runtime.host/0`'s `call`)."
   @spec call(String.t(), binary(), t()) ::
           {{:ok, iodata()} | {:error, String.t(), String.t()}, t()}
   def call(op, arg, state) do
+    with :ok <- Frame.host_call_within_caps(byte_size(op), byte_size(arg)),
+         {:ok, claim} <- claim_arg(arg, state) do
+      try do
+        decoded(op, arg, state)
+      after
+        if claim, do: Host.release_held_bytes(claim)
+      end
+    else
+      {:error, type, message} -> {{:error, type, message}, state}
+    end
+  end
+
+  defp decoded(op, arg, state) do
     case Jason.decode(arg) do
       {:ok, args} when is_list(args) ->
         case translate(op, args, state.uses) do
@@ -116,6 +141,22 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
 
       _other ->
         {{:error, "invalid_argument", "#{op}: the argument is not a JSON array"}, state}
+    end
+  end
+
+  # An argument past `@claim_arg_from` is claimed against the held-bytes
+  # budget while it is decoded and served: the guest's copy of it was
+  # claimed as guest memory, the node's is not.
+  defp claim_arg(arg, _state) when byte_size(arg) < @claim_arg_from, do: {:ok, nil}
+
+  defp claim_arg(arg, state) do
+    case Host.claim_held_bytes(byte_size(arg), nil) do
+      {:ok, claim} ->
+        {:ok, claim}
+
+      {:error, kind, message} ->
+        %{type: type} = Host.claim_refusal(kind, Map.get(state.context, :phase))
+        {:error, type, "the host call's argument (#{byte_size(arg)} bytes): #{message}"}
     end
   end
 
@@ -184,15 +225,27 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
         {:ok, file, state}
 
       :error ->
-        with {:ok, file} <- :file.open(path, [:read, :raw, :binary]),
-             do: {:ok, file, put_in(state.files[path], file)}
+        with {:ok, file} <- :file.open(path, [:read, :raw, :binary]) do
+          key = {__MODULE__, :files, state.files_key}
+          Process.put(key, [file | Process.get(key, [])])
+          {:ok, file, put_in(state.files[path], file)}
+        end
     end
   end
 
-  @doc "Closes the files the run's body reads opened."
+  @doc """
+  Closes the files the run's body reads opened. Any state of the run will
+  do, its first included: the files are noted in the calling process
+  (where host calls are served) under the run's key, so a step closes
+  them in an `after` even when the runtime raised and its last state is
+  lost.
+  """
   @spec close(t()) :: :ok
   def close(state) do
-    Enum.each(state.files, fn {_path, file} -> :file.close(file) end)
+    {__MODULE__, :files, state.files_key}
+    |> Process.delete()
+    |> List.wrap()
+    |> Enum.each(&:file.close/1)
   end
 
   @doc "The body `which` as the run left it: after a `pipeline.call` it is the callee's."
@@ -335,7 +388,7 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
     if state.logged >= @max_log_lines do
       {:ok, [], %{state | dropped_logs: state.dropped_logs + 1}}
     else
-      text = text |> SecretReads.scrub(state.marks) |> cut(@max_log_bytes)
+      text = text |> SecretReads.scrub(state.marks) |> cut(@max_log_bytes) |> one_line()
 
       Logger.info(
         "Language step #{Map.get(state.context, :step)} of pipeline " <>
@@ -498,6 +551,16 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
   # included, as it is.
   defp call_result(nil), do: true
   defp call_result(result), do: result
+
+  # A line break or other control character in a guest's log text is
+  # written escaped, so a script cannot forge a log line of its own.
+  defp one_line(text),
+    do: String.replace(text, ~r/[\x00-\x1f\x7f]/, &escape_control/1)
+
+  defp escape_control("\n"), do: "\\n"
+  defp escape_control("\r"), do: "\\r"
+  defp escape_control("\t"), do: "\\t"
+  defp escape_control(<<byte>>), do: "\\x" <> Base.encode16(<<byte>>)
 
   defp cut(text, max) when byte_size(text) <= max, do: text
 

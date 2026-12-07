@@ -261,22 +261,24 @@ defmodule Alternera.PluginWasmFramework.Uses do
   @doc """
   Checks bindings against a declaration: every declared parameter
   bound, none bound that is not declared. Answers the problems, each
-  naming the parameter.
+  with the parameter's kind and name.
   """
-  @spec check_bindings(t(), bindings()) :: [String.t()]
+  @spec check_bindings(t(), bindings()) :: [{atom(), String.t(), String.t()}]
   def check_bindings(%__MODULE__{} = uses, bindings) do
     unbound =
       for {kind, name, _ops} <- params(uses),
           not Map.has_key?(Map.get(bindings, kind, %{}), name),
-          do: "#{label(kind)} parameter #{name} is not bound to a #{noun(kind)}"
+          do: {kind, name, "#{label(kind)} parameter #{name} is not bound to a #{noun(kind)}"}
 
     undeclared =
       for {kind, names} <- bindings,
           name <- Map.keys(names),
           not declared?(uses, kind, name),
-          do: "#{label(kind)} parameter #{name} is bound but the module does not declare it"
+          do:
+            {kind, name,
+             "#{label(kind)} parameter #{name} is bound but the module does not declare it"}
 
-    unbound ++ Enum.sort(undeclared)
+    unbound ++ Enum.sort_by(undeclared, &elem(&1, 2))
   end
 
   defp declared?(uses, :stores, name), do: Map.has_key?(uses.stores, name)
