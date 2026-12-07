@@ -3,7 +3,7 @@ title: WebAssembly module
 section: Pipeline plugins
 order: 22
 summary: Run a compiled WebAssembly module, uploaded into the step, on the request or response body.
-verified: "0.9.2"
+verified: "0.9.3"
 ---
 
 A **WebAssembly module** step runs a module you compiled yourself,
