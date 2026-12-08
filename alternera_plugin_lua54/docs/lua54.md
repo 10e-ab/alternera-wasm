@@ -3,7 +3,7 @@ title: Lua 5.4
 section: Pipeline plugins
 order: 22
 summary: Run a Lua 5.4 script on the request or response body.
-verified: "0.9.2"
+verified: "0.9.3"
 ---
 
 A **Lua 5.4** step runs a script written in Lua 5.4 that reads the

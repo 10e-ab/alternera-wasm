@@ -3,7 +3,7 @@ title: JavaScript
 section: Pipeline plugins
 order: 21
 summary: Run a JavaScript script on the request or response body.
-verified: "0.9.2"
+verified: "0.9.3"
 ---
 
 A **JavaScript** step runs a script written in JavaScript that reads the
