@@ -32,8 +32,11 @@ defmodule Alternera.PluginWasmFramework.Upload do
        this node in the last minute (a file the tenant stored before is
        taken as it is: it neither compiles here nor counts, and a step
        compiles it when it first runs on a node that lacks it);
-   11. it compiles and answers interface version 0, within 5 s, one
-       compile at a time on the node (`UploadedModules`);
+   11. it compiles, within the compile limit
+       (`Runtime.Port.Compiler.compile_timeout_ms/0`, 120 s), and
+       answers interface version 0 from `alternera_abi` within 5 s
+       (`UploadedModules`, at most `compile_concurrency/0` compiles at
+       once on the node);
    12. it is stored (`Files.put/5`).
 
   The rate and the cache are per node.

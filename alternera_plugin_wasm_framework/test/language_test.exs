@@ -8,8 +8,12 @@ defmodule Alternera.PluginWasmFramework.LanguageTest do
 
   alias Alternera.Plugin.Provisional.Store
   alias Alternera.Plugin.Test, as: PluginTest
+  alias Alternera.Plugin.SettingError
+  alias Alternera.Plugin.Settings
   alias Alternera.PluginWasmFramework.Language
+  alias Alternera.PluginWasmFramework.MemoryLimit
   alias Alternera.PluginWasmFramework.TestLanguage
+  alias Alternera.PluginWasmFramework.TestModuleLanguage
 
   @tenant "language-test"
   @got %{"in" => "vars", "name" => "got"}
@@ -229,6 +233,34 @@ defmodule Alternera.PluginWasmFramework.LanguageTest do
     end
   end
 
+  describe "fail" do
+    defp fail_with(source), do: run(%{"source" => source}, :request_body, "body")
+
+    test "a valid type and status fail the step with them" do
+      assert {:error, "kit_type", "went wrong", %{status: 418, on_purpose: true}} =
+               fail_with("fail kit_type 418 went wrong")
+
+      assert {:error, "kit_type", "no status", %{on_purpose: true} = extra} =
+               fail_with("fail kit_type - no status")
+
+      refute Map.has_key?(extra, :status)
+    end
+
+    test "a type that is not a slug is the script's error" do
+      assert {:error, :script_error, message} = fail_with("fail Bad.Type - went wrong")
+      assert message =~ "fail: the type must be"
+      assert message =~ "Bad.Type"
+    end
+
+    test "a status outside 100 to 599, or not a whole number, is the script's error" do
+      for status <- ~w(700 0 abc 4.5) do
+        assert {:error, :script_error, message} = fail_with("fail kit #{status} went wrong")
+        assert message =~ "fail: the status must be a whole number from 100 to 599"
+        assert message =~ status
+      end
+    end
+  end
+
   describe "limits" do
     test "the summary says the memory used of the limit" do
       {:ok, _body, summary, _extras} = run(%{"source" => "return y"}, :request_body, "x")
@@ -292,7 +324,7 @@ defmodule Alternera.PluginWasmFramework.LanguageTest do
 
       assert message =~ "at most 65536"
 
-      assert {:error, ["Unknown Test language setting(s): colour"]} =
+      assert {:error, ["colour is not a setting"]} =
                TestLanguage.init(%{"direction" => "request", "colour" => "red"})
 
       assert {:error, [message]} =
@@ -302,7 +334,7 @@ defmodule Alternera.PluginWasmFramework.LanguageTest do
                  "memory_limit" => %{"mode" => "body"}
                })
 
-      assert message =~ "Body × needs"
+      assert message =~ "memory_limit.mode body needs the step to hold its body"
     end
 
     test "a limit over the node's ceiling names it" do
@@ -312,7 +344,55 @@ defmodule Alternera.PluginWasmFramework.LanguageTest do
                  "memory_limit" => %{"mode" => "flat", "mib" => 4096}
                })
 
-      assert message =~ "max_memory_mib"
+      assert message ==
+               "memory_limit.mib must be a whole number from 1 to #{MemoryLimit.ceiling_mib()}"
+    end
+
+    test "the schema is one the SDK casts: patterns compile, defaults pass" do
+      for lang <- [TestLanguage.language(), TestModuleLanguage.language()] do
+        assert Settings.schema_problems(Language.settings_schema(lang)) == []
+      end
+    end
+
+    test "errors/2 keys each refusal at its field, collecting the schema's" do
+      assert [
+               %SettingError{key: ["direction"], rule: :direction},
+               %SettingError{key: ["reads_body"], rule: :type},
+               %SettingError{key: ["memory_limit", "mode"], rule: :enum}
+             ] =
+               Language.errors(TestLanguage.language(), %{
+                 "direction" => "sideways",
+                 "reads_body" => "yes",
+                 "memory_limit" => %{"mode" => "heap"}
+               })
+
+      assert [%SettingError{key: ["targets", 0, "to"], rule: :plugin}] =
+               Language.errors(TestLanguage.language(), %{
+                 "direction" => "answer",
+                 "target" => %{"in" => "response_body", "path" => "a"}
+               })
+
+      assert Language.errors(TestLanguage.language(), %{"direction" => "answer"}) == []
+    end
+
+    test "a To row is named by its stored index, and a load refuses a bad row rather than dropping it" do
+      bad_first = %{
+        "direction" => "request",
+        "targets" => [
+          %{"output" => "nope", "to" => %{"in" => "vars", "name" => "a"}},
+          %{"output" => "body", "to" => %{"in" => "request_body", "path" => "x"}}
+        ]
+      }
+
+      assert [%SettingError{key: ["targets", 0]}] =
+               Language.errors(TestLanguage.language(), bad_first)
+
+      assert {:error, [_message]} = TestLanguage.load(bad_first)
+
+      named_first = put_in(bad_first, ["targets", Access.at(0), "output"], "outputs")
+
+      assert [%SettingError{key: ["targets", 1, "to"]}] =
+               Language.errors(TestLanguage.language(), named_first)
     end
 
     test "a script writes a whole body, not a path in it" do

@@ -265,6 +265,47 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
     assert alive?(os_pid)
   end
 
+  test "a process killed because a borrower outlived the deadline is closed, never checked in",
+       %{prepared: prepared} do
+    test = self()
+
+    task_host = %{
+      state: nil,
+      call: fn _op, _arg, state ->
+        send(test, :task_parked)
+        Process.sleep(1_500)
+        {{:ok, "[]"}, state}
+      end,
+      body: fn _which, _offset, _len, state -> {:none, state} end
+    }
+
+    host = %{
+      state: nil,
+      call: fn _op, _arg, state ->
+        [{port, _depth, _state}] = Pool.rows(self())
+        send(test, {:port, port})
+        Task.start(fn -> call(prepared, ~s(host kit.op []), @limits, task_host) end)
+        assert_receive :task_parked, 2_000
+        {{:ok, "[]"}, state}
+      end,
+      body: fn _which, _offset, _len, state -> {:none, state} end
+    }
+
+    {{:ok, _reply}, _stats, nil} = call(prepared, "return warm")
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:timeout, _stats, nil} =
+                 call(prepared, ~s(host kit.op []), %{@limits | timeout_ms: 400}, host)
+
+        assert_received {:port, port}
+        # Closed as the call answers: the pool never holds it idle.
+        assert Port.info(port) == nil
+      end)
+
+    assert log =~ "still borrowed at its deadline"
+  end
+
   test "a borrower that outlives its host call keeps the port until it ends, parked or not",
        %{prepared: prepared} do
     test = self()

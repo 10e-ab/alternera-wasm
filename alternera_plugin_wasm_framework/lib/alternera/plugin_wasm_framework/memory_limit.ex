@@ -23,9 +23,9 @@ defmodule Alternera.PluginWasmFramework.MemoryLimit do
       off) offers Flat only.
 
   Over both sits the node's ceiling per call, `max_memory_mib` in the
-  framework's config (default 128): a save over it is refused with a
-  message that names it, and a Body × limit that grows past it on a large
-  body is held to it.
+  framework's config (default 128): it is the top of the Flat field's
+  range, so a save over it is refused as out of range, and a Body × limit
+  that grows past it on a large body is held to it.
 
       config :alternera_plugin_wasm_framework, max_memory_mib: 128
 
@@ -64,67 +64,73 @@ defmodule Alternera.PluginWasmFramework.MemoryLimit do
   end
 
   @doc """
-  Checks a stored setting (nil is the default). `reads_body?` says whether
-  the step holds a body, without which Body × means nothing;
-  `default_factor` is the multiple a Body × setting without one takes,
-  the language's.
+  The setting's field in a language's `settings_schema/0`: the shape, the
+  bounds and the default (Flat, 4 MiB), which the schema checks
+  (`Alternera.Plugin.Settings`); `parse/3` checks what it cannot say.
+  `default_factor` is the language's starting multiple for Body ×.
   """
-  @spec parse(term(), boolean(), pos_integer()) :: {:ok, t()} | {:error, String.t()}
+  @spec schema_field(pos_integer()) :: Alternera.Plugin.schema_field()
+  def schema_field(default_factor) do
+    %{
+      key: "memory_limit",
+      configurable: false,
+      type: :map,
+      required: false,
+      default: to_settings(default()),
+      fields: [
+        %{
+          key: "mode",
+          type: :enum,
+          required: true,
+          values: ~w(flat body),
+          description: "Flat or Body ×."
+        },
+        %{
+          key: "mib",
+          type: :integer,
+          required: false,
+          range: {1, ceiling_mib()},
+          description: "Flat: the MiB one call may use (#{@default_mib} when absent)."
+        },
+        %{
+          key: "factor",
+          type: :integer,
+          required: false,
+          range: {1, @max_factor},
+          description: "Body ×: the multiple of the body (#{default_factor} when absent)."
+        }
+      ],
+      description:
+        ~s[The memory one call may use: {"mode": "flat", "mib": #{@default_mib}} (the default, enough for a JSON body up to about 300 KB), or {"mode": "body", "factor": #{default_factor}}, a multiple of the body the step holds, never under #{@floor_mib} MiB. This node allows at most #{ceiling_mib()} MiB per call (`max_memory_mib` in the framework's configuration).]
+    }
+  end
+
+  @doc """
+  Reads a setting that passed `schema_field/1`'s checks: the number the
+  mode takes, its default when absent. `reads_body?` says whether the
+  step holds a body, without which Body × means nothing;
+  `default_factor` is the multiple a Body × setting without one takes.
+  An error names the key under the setting it is at.
+  """
+  @spec parse(map(), boolean(), pos_integer()) :: {:ok, t()} | {:error, [String.t()], String.t()}
   def parse(setting, reads_body?, default_factor \\ @default_factor)
 
-  def parse(nil, _reads_body?, _default_factor), do: {:ok, default()}
-
   def parse(%{"mode" => "flat"} = setting, _reads_body?, _default_factor) do
-    with :ok <- known_keys(setting, ~w(mode mib)) do
-      case Map.get(setting, "mib", @default_mib) do
-        mib when is_integer(mib) and mib >= 1 ->
-          if mib > ceiling_mib(),
-            do: {:error, over_ceiling("#{mib} MiB")},
-            else: {:ok, {:flat, mib}}
-
-        other ->
-          {:error, "Memory limit: a Flat limit is a whole number of MiB, got #{inspect(other)}"}
-      end
-    end
+    if Map.has_key?(setting, "factor"),
+      do: {:error, ["factor"], "memory_limit.factor is for a Body × limit only"},
+      else: {:ok, {:flat, Map.get(setting, "mib", @default_mib)}}
   end
 
   def parse(%{"mode" => "body"}, false, _default_factor),
     do:
-      {:error,
-       "Memory limit: Body × needs the step to hold its body (Reads body); use a Flat limit"}
+      {:error, ["mode"],
+       "memory_limit.mode body needs the step to hold its body (reads_body); use a Flat limit"}
 
   def parse(%{"mode" => "body"} = setting, true, default_factor) do
-    with :ok <- known_keys(setting, ~w(mode factor)) do
-      case Map.get(setting, "factor", default_factor) do
-        factor when is_integer(factor) and factor >= 1 and factor <= @max_factor ->
-          {:ok, {:body, factor}}
-
-        other ->
-          {:error,
-           "Memory limit: Body × is a whole multiple from 1 to #{@max_factor}, got #{inspect(other)}"}
-      end
-    end
+    if Map.has_key?(setting, "mib"),
+      do: {:error, ["mib"], "memory_limit.mib is for a Flat limit only"},
+      else: {:ok, {:body, Map.get(setting, "factor", default_factor)}}
   end
-
-  def parse(%{"mode" => other}, _reads_body?, _default_factor),
-    do: {:error, "Memory limit: the mode is flat or body, got #{inspect(other)}"}
-
-  def parse(other, _reads_body?, default_factor),
-    do:
-      {:error,
-       ~s(Memory limit: an object with a mode, {"mode": "flat", "mib": 4} or {"mode": "body", "factor": #{default_factor}}; got #{inspect(other, limit: 5)})}
-
-  defp known_keys(setting, keys) do
-    case Map.keys(setting) -- keys do
-      [] -> :ok
-      unknown -> {:error, "Memory limit: unknown key(s) #{Enum.join(Enum.sort(unknown), ", ")}"}
-    end
-  end
-
-  defp over_ceiling(what),
-    do:
-      "Memory limit: #{what} is over this node's ceiling of #{ceiling_mib()} MiB per call " <>
-        "(max_memory_mib in the configuration)"
 
   @doc """
   The bytes one call may use under `limit` with a body of `body_bytes`:

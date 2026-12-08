@@ -84,6 +84,32 @@ defmodule Alternera.PluginWasmFramework.RuntimeCases do
         assert {:returned, {:raw, "caught"}, nil, %{}} = Frame.decode_reply(reply)
       end
 
+      test "a host call's argument over the cap fails in the guest and never reaches the node",
+           %{prepared: prepared} do
+        parent = self()
+
+        host = %{
+          Runtime.no_host()
+          | call: fn op, arg, s ->
+              send(parent, {:host_call, op, byte_size(arg)})
+              {{:ok, "[]"}, s}
+            end
+        }
+
+        big = ~s([") <> String.duplicate("x", Frame.max_host_arg_bytes()) <> ~s("])
+        limits = %{@limits | memory_bytes: 64 * 1_048_576}
+        {{:ok, reply}, _stats, nil} = call(prepared, "host kit.op " <> big, limits, host)
+
+        assert {:host_error, "argument_too_large", message, %{}} = Frame.decode_reply(reply)
+        assert message =~ "argument is at most"
+        refute_received {:host_call, _op, _size}
+
+        long_op = String.duplicate("o", Frame.max_host_op_bytes() + 1)
+        {{:ok, reply}, _stats, nil} = call(prepared, "host #{long_op} []", @limits, host)
+        assert {:host_error, "argument_too_large", _message, %{}} = Frame.decode_reply(reply)
+        refute_received {:host_call, _op, _size}
+      end
+
       test "a body is read in pieces", %{prepared: prepared} do
         body = String.duplicate("0123456789", 50)
 

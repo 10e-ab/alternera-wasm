@@ -46,7 +46,10 @@ on a loaded laptop. Precompiling the prelude to bytecode, or a
 pre-initialiser that accepts exception handling, would take most of it
 back; neither is done. A save's check (`alternera_check`) compiles the
 source in a bare `lua_newstate`, with no library and no prelude, about
-0.15 ms.
+0.15 ms. The parser's message quotes the script's own bytes (an
+unfinished string), so the glue writes it with each byte that is not
+valid UTF-8 replaced by U+FFFD (`enc_text`), or the check's JSON would
+not decode and the editor would get no line.
 
 Memory: Lua's allocator is `realloc`/`free` on the instance's memory, the
 framework's limit. A refused request makes Lua collect garbage and ask
@@ -102,7 +105,8 @@ it, so the data reads as data; `next` alone sees an empty table, and
 `getmetatable` answers the marker the shown table would.
 
 `fail` raises a table with the type, message and status under a shared
-metatable; a failed host call raises one with the host's type and
+metatable, the status as the script gave it (a whole float as an
+integer), so the framework refuses one that is no HTTP status; a failed host call raises one with the host's type and
 message. `failure` reads them back as `FAILED` or `HOST_ERROR`; a
 "not enough memory" error notes the limit when something was refused
 (`__refused`), and any other error is `SCRIPT_ERROR` with its line split

@@ -106,11 +106,13 @@ local function text(v)
 end
 
 fail = function(kind, message, status)
+  -- As given (a whole float as an integer): the step refuses a status
+  -- that is no HTTP status.
   local code = ""
-  if math_type(status) == "integer" and status > 0 then
-    code = tostring(status)
-  elseif math_type(status) == "float" and status > 0 and status == math_floor(status) then
+  if math_type(status) == "float" and status == math_floor(status) then
     code = tostring(math_floor(status))
+  elseif status ~= nil then
+    code = tostring(status)
   end
   error(setmetatable({kind = "fail", type = text(kind), message = text(message), status = code}, TYPED))
 end

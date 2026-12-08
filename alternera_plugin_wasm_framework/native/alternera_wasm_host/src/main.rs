@@ -54,6 +54,12 @@ const MAX_TABLE_ELEMENTS: usize = 1_000_000;
 const MAX_TABLES: u32 = 4;
 /// Uploaded modules a serving port keeps loaded beside its pinned ones.
 const MAX_UNPINNED: usize = 64;
+/// A host call's operation name and argument, at most: a larger one is
+/// refused in the guest (`argument_too_large`) before a byte of it is
+/// copied out of guest memory (the node's `Frame.max_host_op_bytes/0`,
+/// `Frame.max_host_arg_bytes/0`).
+const MAX_HOST_OP_BYTES: usize = 64;
+const MAX_HOST_ARG_BYTES: usize = 8 * 1024 * 1024;
 
 const REQUIRED_EXPORTS: [&str; 5] = [
     "alternera_abi",
@@ -371,6 +377,9 @@ fn host_call(
         return Ok(0);
     }
     let memory = memory_of(&mut caller)?;
+    if let Some(refusal) = over_caps(op_len, arg_len) {
+        return give(&mut caller, memory, &refusal);
+    }
     let op = read_guest(&mut caller, memory, op_ptr, op_len)?;
     let arg = read_guest(&mut caller, memory, arg_ptr, arg_len)?;
     write_frame(&[b"c", &(op.len() as u32).to_le_bytes(), &op, &arg]);
@@ -385,17 +394,45 @@ fn host_call(
     if reply.get(1) != Some(&1) {
         return Ok(0);
     }
-    let answer = &reply[2..];
+    give(&mut caller, memory, &reply[2..])
+}
 
+/// The answer to a host call over the caps, as the node words it
+/// (`Frame.host_call_within_caps/2`): 1, then the error's type and message
+/// as fields. None for a call within them.
+fn over_caps(op_len: i32, arg_len: i32) -> Option<Vec<u8>> {
+    let (op_len, arg_len) = (op_len.max(0) as usize, arg_len.max(0) as usize);
+    let message = if op_len > MAX_HOST_OP_BYTES {
+        format!("a host operation's name is at most {MAX_HOST_OP_BYTES} bytes, got {op_len}")
+    } else if arg_len > MAX_HOST_ARG_BYTES {
+        format!("a host call's argument is at most {MAX_HOST_ARG_BYTES} bytes, got {arg_len}")
+    } else {
+        return None;
+    };
+    let mut answer = vec![1u8];
+    for field in [b"argument_too_large".as_slice(), message.as_bytes()] {
+        answer.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        answer.extend_from_slice(field);
+    }
+    Some(answer)
+}
+
+/// Writes a host call's answer into a buffer from the guest's own
+/// `alternera_alloc` and packs where it is; 0 when the guest had no room.
+fn give(
+    caller: &mut Caller<'_, Ctx>,
+    memory: wasmtime::Memory,
+    answer: &[u8],
+) -> wasmtime::Result<i64> {
     let alloc = match caller.get_export("alternera_alloc") {
-        Some(Extern::Func(f)) => f.typed::<i32, i32>(&caller)?,
+        Some(Extern::Func(f)) => f.typed::<i32, i32>(&*caller)?,
         _ => return Err(wasmtime::format_err!("the module exports no alternera_alloc")),
     };
-    let ptr = alloc.call(&mut caller, answer.len() as i32)?;
+    let ptr = alloc.call(&mut *caller, answer.len() as i32)?;
     if ptr == 0 {
         return Ok(0);
     }
-    memory.write(&mut caller, ptr as u32 as usize, answer)?;
+    memory.write(&mut *caller, ptr as u32 as usize, answer)?;
     Ok(((ptr as u32 as i64) << 32) | answer.len() as i64)
 }
 

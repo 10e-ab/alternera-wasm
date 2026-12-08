@@ -506,6 +506,31 @@ static int valid_utf8(const unsigned char *s, size_t n) {
   return 1;
 }
 
+/* `s` as a JSON string, each byte that is not part of valid UTF-8
+ * replaced by U+FFFD: for text the guest did not make, such as the
+ * parser's message, which quotes the script's own bytes. */
+static void enc_text(buf_t *b, const char *s, size_t n) {
+  buf_t clean = {0};
+  size_t i = 0;
+  while (i < n) {
+    size_t len = 1;
+    unsigned char c = (unsigned char)s[i];
+    if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (i + len <= n && valid_utf8((const unsigned char *)s + i, len)) {
+      buf_add(&clean, s + i, len);
+      i += len;
+    } else {
+      buf_add(&clean, "\xEF\xBF\xBD", 3);
+      i++;
+    }
+  }
+  if (clean.failed) b->failed = 1;
+  enc_string(b, clean.p ? clean.p : "", clean.n);
+  buf_free(&clean);
+}
+
 static int number_text(lua_State *L, int idx, char *tmp, size_t size) {
   if (lua_isinteger(L, idx))
     return snprintf(tmp, size, LUA_INTEGER_FMT, (LUAI_UACINT)lua_tointeger(L, idx));
@@ -1741,7 +1766,7 @@ ALTERNERA_EXPORT("alternera_check") int64_t alternera_check(int32_t ptr, int32_t
     buf_add(&b, number, (size_t)n);
   }
   buf_add(&b, "\"message\":", 10);
-  enc_string(&b, rest, strlen(rest));
+  enc_text(&b, rest, strlen(rest));
   buf_add(&b, "}]", 2);
   if (b.failed) {
     buf_free(&b);

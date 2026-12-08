@@ -27,9 +27,15 @@ defmodule Alternera.PluginWasmFramework.PortClaimsTest do
   @mib 1_048_576
 
   setup do
-    host = Application.fetch_env!(:alternera_plugin_sdk, :host)
+    host = Application.get_env(:alternera_plugin_sdk, :host)
     Application.put_env(:alternera_plugin_sdk, :host, ClaimingHost)
-    on_exit(fn -> Application.put_env(:alternera_plugin_sdk, :host, host) end)
+
+    on_exit(fn ->
+      if host,
+        do: Application.put_env(:alternera_plugin_sdk, :host, host),
+        else: Application.delete_env(:alternera_plugin_sdk, :host)
+    end)
+
     {:ok, module} = Modules.load(@wasm_path, Port)
     %{prepared: module.prepared}
   end

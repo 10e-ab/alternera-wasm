@@ -69,10 +69,12 @@ defmodule Alternera.PluginWasmFramework.UsesTest do
     {:ok, partial} = Uses.bindings(%{"stores" => %{"sessions" => "x", "other" => "y"}})
 
     assert Uses.check_bindings(uses(), partial) == [
-             "Pipeline parameter enrich is not bound to a pipeline",
-             "Variable parameter region is not bound to a tenant variable",
-             "Secret parameter api_key is not bound to a tenant secret",
-             "Store parameter other is bound but the module does not declare it"
+             {:pipelines, "enrich", "Pipeline parameter enrich is not bound to a pipeline"},
+             {:variables, "region",
+              "Variable parameter region is not bound to a tenant variable"},
+             {:secrets, "api_key", "Secret parameter api_key is not bound to a tenant secret"},
+             {:stores, "other",
+              "Store parameter other is bound but the module does not declare it"}
            ]
   end
 

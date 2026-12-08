@@ -54,7 +54,7 @@ What differs from Script:
 
 The source is a Lua chunk, at most 64 KiB: `return` gives the result.
 It is compiled when you save, and a syntax error refuses the step with
-its line (`Lua 5.4 does not compile: line 3: <name> expected near
+its line (`source does not compile: line 3: <name> expected near
 '='`). The editor checks the source as you type and marks the line
 under the source and in its margin. **Format** lays the source out in
 the usual Lua style. **Find in script** marks every match of what you
@@ -91,11 +91,11 @@ The same globals as a Script step:
 
 | Global | What it holds |
 |--------|---------------|
-| `req` | The request: `req.headers` (names in lower case), `req.query`, `req.body`, `req.content_type`, and the facts a template reads: `req.path`, `req.method`, `req.request_id`, `req.timestamp`, `req.client_ip`, `req.client_cert`, `req.caller`, `req.path_params`, `req.allowed_methods`. On a response step, the request as it was forwarded, without its body |
+| `req` | The request: `req.headers` (names in lower case), `req.query`, `req.body`, `req.content_type`, and the facts a template reads: `req.path`, `req.method`, `req.request_id`, `req.timestamp`, `req.client_ip`, `req.client_cert`, `req.caller`, `req.path_params`. On a response step, the request as it was forwarded, without its body |
 | `res` | On a response step, the response: `res.headers`, `res.status`, `res.body`, `res.content_type`. `nil` on a request step |
 | `vars`, `context`, `steps`, `input` | As in [Script](plugin-script.md#what-a-script-reads); `steps` is read only at every level: a write stops the script |
 | `err` | In a catch or On error, the error being handled (`err.type`, `err.message`, `err.status`) |
-| `outputs` | An empty table: each name the script sets (`outputs.order_id = 42`) is a named value its **To** rows write |
+| `outputs` | An empty table: each name the script sets (`outputs.order_id = 42`) is a named value its **To** rows write. Set to anything but a table of names to JSON values, the run fails with `invalid_result` |
 
 A body is a string of the bytes the proxy holds. It is read when the
 script first reads `req.body` or `res.body`, not before.
@@ -166,7 +166,7 @@ decoded object's keys come out sorted, not in their order in the text;
 | `store.list(store, opts)` | `entries, more`: `entries` an array of `{key, value, age}`, `more` true when more matched than `limit` took (100 by default, at most 1000); `prefix` |
 | `tenant.var("NAME")`, `tenant.secret("NAME")` | As in [Script](plugin-script.md#what-a-script-reads): a plain variable's value, a secret's reference |
 | `pipeline.call("name", inputs)` | Runs another pipeline of the tenant and returns its result; `req`, `res` and `vars` are then what it left, its body included |
-| `fail(type, message, status)` | Ends the script and fails the step with that error, as a [Fail](plugin-fail.md) step does |
+| `fail(type, message, status)` | Ends the script and fails the step with that error, as a [Fail](plugin-fail.md) step does. `type` is 1 to 64 of `a-z 0-9 _ -`, `status` a whole number from 100 to 599 or `nil`; anything else fails the step with `script_error` |
 | `log(...)` | Writes its arguments, as text and separated by spaces, to the proxy's log, at most 50 lines a run |
 | `now()`, `now("ms")`, `now("unix")` | The time now: ISO 8601 text in UTC to the second, or Unix milliseconds or seconds as integers |
 | `time.add(t, seconds)` | `t` moved by `seconds`: ISO 8601 text gives ISO text back (in UTC, keeping milliseconds when there are any), a Unix number a number |
@@ -182,6 +182,8 @@ The rest is the language's own: `string` (with Lua patterns and
 
 Not here yet:
 
+- `resources.*`, the resource lookups;
+- `req.json` and `res.json`: decode the body with `json.decode(req.body)`;
 - `os.date`, `os.time`, `os.clock` and `os.difftime`;
 - `random.seed`;
 - `xml`;

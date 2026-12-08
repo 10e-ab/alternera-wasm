@@ -12,8 +12,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   compiled modules (`Runtime.Port.Compiler`) and answers a handle to the
   file. `call/5`:
 
-    1. checks a process out of the pool (the caller becomes its port's
-       owner), or, for a call made while a holder up the caller's chain is
+    1. checks a process out of the pool for the call's tenant (the caller
+       becomes its port's owner; `Pool` shares its processes between
+       tenants), or, for a call made while a holder up the caller's chain is
        parked in a host call, borrows that holder's port
        (`Pool.held_port/0`): a nested call runs in a second instance in the
        same process. The port is lent only for the host call's length,
@@ -48,6 +49,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   require Logger
 
   alias Alternera.Plugin.Host
+  alias Alternera.PluginWasmFramework.Frame
   alias Alternera.PluginWasmFramework.Modules
   alias Alternera.PluginWasmFramework.Runtime
   alias Alternera.PluginWasmFramework.Runtime.Port.Compiler
@@ -92,6 +94,14 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
 
   @impl Runtime
   def preload(%__MODULE__{} = module), do: Pool.preload(module)
+
+  @doc """
+  Whether the module's compiled file is still there: a cleaner of the
+  temporary directory may remove it from under the node, and then
+  `Modules` and `UploadedModules` compile it again.
+  """
+  @spec available?(t()) :: boolean()
+  def available?(%__MODULE__{path: path}), do: File.regular?(path)
 
   @impl Runtime
   def discard(%__MODULE__{path: path}) do
@@ -159,7 +169,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   end
 
   defp leased(call) do
-    case Pool.checkout(call.deadline) do
+    case Pool.checkout(call.deadline, call.tenant) do
       {:ok, lease} ->
         Pool.hold(lease.port)
 
@@ -357,7 +367,11 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
           "A WebAssembly call's process was still borrowed at its deadline; killing it"
         )
 
+        # Closed at once, by this process though a borrower is connected:
+        # a port merely killed may still be open when the call hands it
+        # back, and the pool would lend a dying process to its next call.
         Compiler.kill(os_pid)
+        close(port)
         {:timeout, call}
     end
   end
@@ -391,16 +405,18 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
       :erlang.raise(kind, reason, stack)
   end
 
+  # The host program refuses an operation or argument over the caps
+  # itself (`Frame.host_call_within_caps/2`); one that got here anyway is
+  # refused the same way, unread.
   defp host_reply(host, op, arg) do
-    case host.call.(op, arg, host.state) do
-      {{:ok, answer}, state} -> {[0 | answer], state}
-      {{:error, type, message}, state} -> {[1, field(type), field(message)], state}
-    end
-  end
+    case Frame.host_call_within_caps(byte_size(op), byte_size(arg)) do
+      :ok ->
+        {answer, state} = host.call.(op, arg, host.state)
+        {Frame.host_answer(answer), state}
 
-  defp field(text) do
-    text = IO.iodata_to_binary(text)
-    [<<byte_size(text)::little-32>>, text]
+      error ->
+        {Frame.host_answer(error), host.state}
+    end
   end
 
   defp body_read(call, port, os_pid, which, offset, len) do

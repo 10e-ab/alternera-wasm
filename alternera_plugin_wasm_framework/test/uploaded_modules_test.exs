@@ -19,6 +19,20 @@ defmodule Alternera.PluginWasmFramework.UploadedModulesTest do
     end
   end
 
+  # Long, for a module tagged "long": another compile must not wait on it.
+  defmodule Long do
+    @moduledoc false
+    def prepare(wasm) do
+      if :binary.match(wasm, "long") != :nomatch, do: Process.sleep(2_000)
+      {:ok, {:prepared, byte_size(wasm)}}
+    end
+  end
+
+  defmodule Crashing do
+    @moduledoc false
+    def prepare(_wasm), do: raise("the compiler fell over")
+  end
+
   setup do
     UploadedModules.clear()
 
@@ -109,5 +123,54 @@ defmodule Alternera.PluginWasmFramework.UploadedModulesTest do
     UploadedModules.own("t1", "d")
     assert UploadedModules.owned?("t1", "d")
     refute UploadedModules.owned?("t2", "d")
+  end
+
+  test "a long compile does not hold up another module's compile" do
+    long = module("long", 10)
+    short = module("s", 10)
+    waiting = Task.async(fn -> UploadedModules.compile(long, %{tenant_id: "a"}, Long) end)
+    Process.sleep(50)
+
+    started = System.monotonic_time(:millisecond)
+    assert {:ok, _} = UploadedModules.compile(short, %{tenant_id: "b", wait_ms: 1_000}, Long)
+    assert System.monotonic_time(:millisecond) - started < 1_000
+    assert {:ok, _} = Task.await(waiting)
+  end
+
+  test "two callers of one module share its compile" do
+    wasm = module("t", 10)
+    tasks = for _n <- 1..3, do: Task.async(fn -> UploadedModules.compile(wasm, %{}, Slow) end)
+    assert [{:ok, a}, {:ok, a}, {:ok, a}] = Enum.map(tasks, &Task.await/1)
+  end
+
+  test "a compile that crashes is an error, and the node keeps what it knew" do
+    UploadedModules.own("t1", "kept")
+    assert {:ok, _} = UploadedModules.compile(module("k", 10), %{}, Prepared)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:error, message} = UploadedModules.compile(module("c", 10), %{}, Crashing)
+      assert message =~ "could not be compiled"
+    end)
+
+    assert UploadedModules.owned?("t1", "kept")
+    assert {:ok, _} = UploadedModules.lookup(Modules.digest(module("k", 10)), Prepared)
+  end
+
+  test "the tables outlive a crash of the server" do
+    UploadedModules.own("t1", "kept")
+    wasm = module("x", 10)
+    assert {:ok, _} = UploadedModules.compile(wasm, %{}, Prepared)
+    server = Process.whereis(UploadedModules)
+    ref = Process.monitor(server)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      Process.exit(server, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^server, :killed}
+      Process.sleep(100)
+    end)
+
+    assert Process.whereis(UploadedModules) not in [nil, server]
+    assert UploadedModules.owned?("t1", "kept")
+    assert {:ok, _} = UploadedModules.lookup(Modules.digest(wasm), Prepared)
   end
 end

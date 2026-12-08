@@ -8,13 +8,28 @@ defmodule Alternera.PluginWasmFramework.UploadedModules do
   used going first when a new one does not fit. A module evicted is
   compiled again from storage on its next use.
 
-  Compiling is CPU-heavy and has no time limit of its own, so uploaded
-  modules compile **one at a time per node**, uploads and cache misses
-  alike, in this server. A caller that finds no entry reads the file
+  Compiling is CPU-heavy and takes up to the runtime's compile limit
+  (`Runtime.Port.Compiler.compile_timeout_ms/0`), so this server never
+  compiles itself: it runs each compile as a task of its own
+  (`CompileTasks`), at most `compile_concurrency/0` at once on the node,
+  uploads and cache misses alike. One digest compiles once: a caller
+  that asks for a digest being compiled waits for that compile. A compile
+  that waits for its turn goes to the tenant running the fewest, then to
+  the one asked first, so one tenant's slow uploads do not queue every
+  other tenant's modules. A caller that finds no entry reads the file
   itself (in its own process, which may hold a database connection) and
   asks the server to compile it, waiting at most `compile_wait_ms/0`;
   past that the call fails with `:not_ready` while the compile finishes
-  and the entry is kept for the next call.
+  and the entry is kept for the next call. A compile that crashes is an
+  error for its callers; the server goes on.
+
+  The tables (the entries, the ownership notes and `Upload`'s rate) are
+  owned by `UploadedModules.Tables`, a process that does nothing else, so
+  they outlive a crash of this server.
+
+  An entry whose runtime no longer holds what it prepared (`Runtime.Port`'s
+  compiled file, removed from under the node) is a miss, and compiled
+  again.
 
   An entry is keyed by digest only. Who may run it is not this module's
   business: a step checks that its tenant stored the file first
@@ -32,13 +47,48 @@ defmodule Alternera.PluginWasmFramework.UploadedModules do
   alias Alternera.PluginWasmFramework.ModuleFile
   alias Alternera.PluginWasmFramework.Modules
   alias Alternera.PluginWasmFramework.Runtime
-  alias Alternera.PluginWasmFramework.Upload
   alias Alternera.PluginWasmFramework.Uses
 
   @table __MODULE__
   @owned __MODULE__.Owned
   @default_cache_bytes 256 * 1_048_576
   @compile_wait_ms 30_000
+  @tasks Alternera.PluginWasmFramework.CompileTasks
+
+  defmodule Tables do
+    @moduledoc false
+    # Owns the tables of `UploadedModules` and `Upload`, and does nothing
+    # else: they outlive a crash of the server that works on them.
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+
+    @impl GenServer
+    def init(_opts) do
+      :ets.new(Alternera.PluginWasmFramework.UploadedModules, [
+        :named_table,
+        :public,
+        :set,
+        read_concurrency: true
+      ])
+
+      :ets.new(Alternera.PluginWasmFramework.UploadedModules.Owned, [
+        :named_table,
+        :public,
+        :set,
+        read_concurrency: true
+      ])
+
+      :ets.new(Alternera.PluginWasmFramework.Upload.Rate, [
+        :named_table,
+        :public,
+        :set,
+        write_concurrency: true
+      ])
+
+      {:ok, nil}
+    end
+  end
 
   @typedoc """
   A compiled upload: the module as `Modules` answers it, its declared
@@ -53,6 +103,19 @@ defmodule Alternera.PluginWasmFramework.UploadedModules do
   @spec compile_wait_ms() :: pos_integer()
   def compile_wait_ms, do: @compile_wait_ms
 
+  @doc """
+  How many uploaded modules compile at once on the node
+  (`:compile_concurrency` in the framework's env; by default a quarter of
+  the schedulers, at least two).
+  """
+  @spec compile_concurrency() :: pos_integer()
+  def compile_concurrency do
+    case Application.get_env(:alternera_plugin_wasm_framework, :compile_concurrency) do
+      n when is_integer(n) and n > 0 -> n
+      _unset -> max(2, div(System.schedulers_online(), 4))
+    end
+  end
+
   @doc "The cache's size budget, in bytes of module files."
   @spec cache_bytes() :: pos_integer()
   def cache_bytes do
@@ -66,14 +129,25 @@ defmodule Alternera.PluginWasmFramework.UploadedModules do
   The entry for `digest` when it is compiled on this node for `runtime`,
   marked used. An entry another runtime compiled (the runtime was
   switched, as a load profile does) is a miss: the compile that follows
-  replaces it.
+  replaces it. So is one whose runtime no longer holds what it prepared
+  (`Modules.usable?/1`): it is dropped.
   """
   @spec lookup(String.t(), module()) :: {:ok, entry()} | :miss
   def lookup(digest, runtime \\ Runtime.impl()) do
     case :ets.lookup(@table, digest) do
       [{^digest, %{module: %{runtime: ^runtime}} = entry, _used}] ->
-        :ets.update_element(@table, digest, {3, System.monotonic_time()})
-        {:ok, entry}
+        if Modules.usable?(entry.module) do
+          :ets.update_element(@table, digest, {3, System.monotonic_time()})
+          {:ok, entry}
+        else
+          Logger.warning(
+            "The compiled form of uploaded WebAssembly module #{String.slice(digest, 0, 12)} " <>
+              "is gone; compiling it again"
+          )
+
+          :ets.match_delete(@table, {digest, entry, :_})
+          :miss
+        end
 
       _other ->
         :miss
@@ -103,8 +177,9 @@ defmodule Alternera.PluginWasmFramework.UploadedModules do
   end
 
   @doc """
-  Compiles `wasm` on this node, one compile at a time, and keeps it:
-  the entry, or why it does not compile. Waits at most `info.wait_ms`,
+  Compiles `wasm` on this node, in a task of its own (at most
+  `compile_concurrency/0` at once), and keeps it: the entry, or why it
+  does not compile. Waits at most `info.wait_ms`,
   capped at `compile_wait_ms/0` (`:not_ready` then); a step passes its
   time left, so a wait never outlasts the step.
   """
@@ -138,33 +213,118 @@ defmodule Alternera.PluginWasmFramework.UploadedModules do
   @spec clear() :: :ok
   def clear, do: GenServer.call(__MODULE__, :clear)
 
+  # The jobs, by `{digest, runtime}`: the bytes, who waits for them, and
+  # the task compiling them (nil while queued); `tasks` finds a job by
+  # its task's reference.
   @impl GenServer
-  def init(_opts) do
-    :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
-    :ets.new(@owned, [:named_table, :public, :set, read_concurrency: true])
-    :ets.new(Upload.Rate, [:named_table, :public, :set, write_concurrency: true])
-    {:ok, %{}}
-  end
+  def init(_opts), do: {:ok, %{jobs: %{}, tasks: %{}, seq: 0}}
 
   @impl GenServer
-  def handle_call({:compile, wasm, info, runtime}, _from, state) do
+  def handle_call({:compile, wasm, info, runtime}, from, state) do
     digest = Modules.digest(wasm)
+    key = {digest, runtime}
 
-    # A caller that waited behind another's compile of the same file.
-    reply =
-      case lookup(digest, runtime) do
-        {:ok, entry} -> {:ok, entry}
-        :miss -> compile_now(wasm, digest, info, runtime)
-      end
+    case {lookup(digest, runtime), Map.fetch(state.jobs, key)} do
+      {{:ok, entry}, _job} ->
+        {:reply, {:ok, entry}, state}
 
-    {:reply, reply, state}
+      {:miss, {:ok, job}} ->
+        {:noreply, put_in(state.jobs[key], %{job | waiters: [from | job.waiters]})}
+
+      {:miss, :error} ->
+        job = %{
+          wasm: wasm,
+          info: info,
+          tenant: info[:tenant_id],
+          seq: state.seq,
+          waiters: [from],
+          task: nil
+        }
+
+        state = %{state | jobs: Map.put(state.jobs, key, job), seq: state.seq + 1}
+        {:noreply, start_jobs(state)}
+    end
   end
 
   def handle_call(:clear, _from, state) do
+    # Jobs in flight finish and are kept; only what is compiled goes.
     :ets.foldl(fn {_d, e, _u}, :ok -> discard(e.module) end, :ok, @table)
     :ets.delete_all_objects(@table)
     :ets.delete_all_objects(@owned)
     {:reply, :ok, state}
+  end
+
+  @impl GenServer
+  def handle_info({ref, result}, state) when is_map_key(state.tasks, ref) do
+    Process.demonitor(ref, [:flush])
+
+    # Kept here, not in the task: evictions are this server's alone.
+    reply =
+      case result do
+        {:ok, entry} ->
+          keep(entry.module.digest, entry)
+          {:ok, entry}
+
+        {:error, _message} = error ->
+          error
+      end
+
+    {:noreply, finish(state, ref, reply)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state)
+      when is_map_key(state.tasks, ref) do
+    {digest, _runtime} = state.tasks[ref]
+
+    Logger.error(
+      "The compile of uploaded WebAssembly module #{String.slice(digest, 0, 12)} " <>
+        "crashed: #{inspect(reason, limit: 8)}"
+    )
+
+    {:noreply, finish(state, ref, {:error, "the module could not be compiled"})}
+  end
+
+  def handle_info(_other, state), do: {:noreply, state}
+
+  defp finish(state, ref, reply) do
+    {key, tasks} = Map.pop!(state.tasks, ref)
+    {job, jobs} = Map.pop!(state.jobs, key)
+    Enum.each(job.waiters, &GenServer.reply(&1, reply))
+    start_jobs(%{state | jobs: jobs, tasks: tasks})
+  end
+
+  # Starts queued jobs while fewer than the limit run: the tenant running
+  # the fewest first, then the job asked for first.
+  defp start_jobs(state) do
+    if map_size(state.tasks) >= compile_concurrency() do
+      state
+    else
+      running =
+        state.jobs
+        |> Map.values()
+        |> Enum.reject(&is_nil(&1.task))
+        |> Enum.frequencies_by(& &1.tenant)
+
+      queued = for {key, %{task: nil} = job} <- state.jobs, do: {key, job}
+
+      case Enum.min_by(
+             queued,
+             fn {_key, job} -> {Map.get(running, job.tenant, 0), job.seq} end,
+             fn -> nil end
+           ) do
+        nil ->
+          state
+
+        {{digest, runtime} = key, job} ->
+          %Task{ref: ref} =
+            Task.Supervisor.async_nolink(@tasks, fn ->
+              compile_now(job.wasm, digest, job.info, runtime)
+            end)
+
+          state = put_in(state.jobs[key], %{job | task: ref, wasm: nil})
+          start_jobs(%{state | tasks: Map.put(state.tasks, ref, key)})
+      end
+    end
   end
 
   defp compile_now(wasm, digest, info, runtime) do
@@ -181,11 +341,10 @@ defmodule Alternera.PluginWasmFramework.UploadedModules do
         size: byte_size(wasm)
       }
 
-      # Another runtime's entry for the digest is replaced and not
-      # discarded: a call may still be running on it, and a port
-      # runtime's file goes with the boot's cache directory.
-      keep(digest, entry)
-
+      # Kept by the server (`handle_info/2`). Another runtime's entry for
+      # the digest is replaced and not discarded: a call may still be
+      # running on it, and a port runtime's file goes with the boot's
+      # cache directory.
       Logger.info(
         "Compiled uploaded WebAssembly module #{String.slice(digest, 0, 12)} " <>
           "(#{byte_size(wasm)} bytes) for tenant #{inspect(info[:tenant_id])} " <>

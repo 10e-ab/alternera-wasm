@@ -32,6 +32,52 @@ defmodule Alternera.PluginWasmFramework.Frame do
   @value_json 1
   @has_content_type 2
 
+  # A host call's operation name and argument, at most: both runtimes
+  # refuse a larger one in the guest, before a byte of it reaches the
+  # node (the Rust host keeps the same numbers, `MAX_HOST_OP_BYTES`,
+  # `MAX_HOST_ARG_BYTES`). 8 MiB holds a store value at the store's
+  # default limit (1 MiB) many times over, escaped as JSON.
+  @max_host_op_bytes 64
+  @max_host_arg_bytes 8 * 1_048_576
+
+  @doc "The most bytes a host call's operation name may have."
+  @spec max_host_op_bytes() :: pos_integer()
+  def max_host_op_bytes, do: @max_host_op_bytes
+
+  @doc "The most bytes a host call's argument may have."
+  @spec max_host_arg_bytes() :: pos_integer()
+  def max_host_arg_bytes, do: @max_host_arg_bytes
+
+  @doc """
+  Whether a host call of an `op_len`-byte operation and an `arg_len`-byte
+  argument is within the caps; when not, the error the guest gets.
+  """
+  @spec host_call_within_caps(integer(), integer()) :: :ok | {:error, String.t(), String.t()}
+  def host_call_within_caps(op_len, arg_len) do
+    cond do
+      op_len > @max_host_op_bytes ->
+        {:error, "argument_too_large",
+         "a host operation's name is at most #{@max_host_op_bytes} bytes, got #{op_len}"}
+
+      arg_len > @max_host_arg_bytes ->
+        {:error, "argument_too_large",
+         "a host call's argument is at most #{@max_host_arg_bytes} bytes, got #{arg_len}"}
+
+      true ->
+        :ok
+    end
+  end
+
+  @doc "A host call's answer as the guest reads it (`alternera_host`)."
+  @spec host_answer({:ok, iodata()} | {:error, String.t(), String.t()}) :: iodata()
+  def host_answer({:ok, answer}), do: [0 | answer]
+  def host_answer({:error, type, message}), do: [1, field(type), field(message)]
+
+  defp field(text) do
+    text = IO.iodata_to_binary(text)
+    [<<byte_size(text)::little-32>>, text]
+  end
+
   @typedoc "A returned value: the raw bytes of a string, or a JSON value."
   @type value :: {:raw, binary()} | {:json, term()}
 
@@ -41,7 +87,7 @@ defmodule Alternera.PluginWasmFramework.Frame do
   @type reply ::
           {:returned, value(), String.t() | nil, outputs()}
           | {:nothing, outputs()}
-          | {:failed, String.t(), String.t(), pos_integer() | nil, outputs()}
+          | {:failed, String.t(), String.t(), integer() | {:invalid, String.t()} | nil, outputs()}
           | {:script_error, String.t(), pos_integer() | nil, outputs()}
           | :allocation_refused
           | {:invalid_result, String.t(), outputs()}
@@ -88,7 +134,7 @@ defmodule Alternera.PluginWasmFramework.Frame do
   defp reply(@nothing, _flags, _a, _b, _c, outputs), do: {:nothing, outputs}
 
   defp reply(@failed, _flags, type, message, status, outputs),
-    do: {:failed, type, message, number(status), outputs}
+    do: {:failed, type, message, status(status), outputs}
 
   defp reply(@script_error, _flags, message, line, _c, outputs),
     do: {:script_error, message, number(line), outputs}
@@ -118,6 +164,17 @@ defmodule Alternera.PluginWasmFramework.Frame do
       {:ok, %Jason.OrderedObject{values: values}} -> {:ok, Map.new(values)}
       {:ok, _other} -> {:error, "outputs must be an object of names to values"}
       {:error, why} -> {:error, "outputs is not JSON: #{why}"}
+    end
+  end
+
+  # A `fail`'s status as the script gave it: nil for none, the number, or
+  # `{:invalid, text}` for anything else (the step refuses it).
+  defp status(<<>>), do: nil
+
+  defp status(text) do
+    case Integer.parse(text) do
+      {n, ""} -> n
+      _other -> {:invalid, text}
     end
   end
 

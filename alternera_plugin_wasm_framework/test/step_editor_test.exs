@@ -9,6 +9,7 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
   import Phoenix.LiveViewTest
 
   alias Alternera.Plugin.Provisional.Files
+  alias Alternera.Plugin.SettingError
   alias Alternera.PluginWasmFramework.MemoryLimit
   alias Alternera.PluginWasmFramework.StepEditor
   alias Alternera.PluginWasmFramework.TestLanguage
@@ -141,7 +142,7 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
         render_with(Map.put(@request, "memory_limit", %{"mode" => "flat", "mib" => "lots"}))
 
       assert [list] = Regex.run(~r/<ul[^>]*id="p-memory-error".*?<\/ul>/s, html)
-      assert list =~ "Memory limit: a Flat limit is a whole number of MiB"
+      assert list =~ "memory_limit.mib must be a whole number"
       refute html =~ ~s(id="p-check")
     end
 
@@ -244,8 +245,11 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
 
       {:noreply, socket} = event(@request, "memory_value", params.("6x"))
       assert socket.assigns.settings["memory_limit"] == %{"mode" => "flat", "mib" => "6x"}
-      assert [message] = socket.assigns.check
-      assert message =~ "Memory limit: a Flat limit is a whole number of MiB"
+
+      assert [%SettingError{key: ["memory_limit", "mib"], message: message}] =
+               socket.assigns.check
+
+      assert message =~ "memory_limit.mib must be a whole number"
 
       {:noreply, socket} =
         event(
@@ -332,7 +336,9 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
           socket(@request)
         )
 
-      assert socket.assigns.compile == ["The source could not be checked."]
+      assert socket.assigns.compile == [
+               SettingError.new(["source"], "source could not be checked")
+             ]
     end
 
     test "a compile result for a source no longer current is dropped" do
@@ -357,7 +363,9 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
           socket
         )
 
-      assert socket.assigns.compile == ["Test language does not compile: line 2: !bad"]
+      assert socket.assigns.compile == [
+               SettingError.new(["source"], "source does not compile: line 2: !bad")
+             ]
     end
   end
 
@@ -508,10 +516,10 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
       hex = stored()
 
       html =
-        render_module(module_settings(hex),
+        render_module(module_settings(hex, %{"bindings" => %{"pipelines" => %{"gone" => "x"}}}),
           errors: [
-            "Test module: Store parameter sessions is not bound to a store",
-            "Test module: Pipeline parameter gone is bound but the module does not declare it"
+            "Store parameter sessions is not bound to a store",
+            "Pipeline parameter gone is bound but the module does not declare it"
           ]
         )
 
