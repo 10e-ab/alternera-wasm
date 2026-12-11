@@ -68,7 +68,9 @@ asciidoctor -o /dev/null --failure-level=WARN docs/internals.adoc
 3. `scripts/host_checksums.sh <version>` writes the sums into the
    framework's `priv/native/checksums.term`; commit it to `main`.
 4. Publish the draft release, then the packages (below).
-5. In Alternera, change the requirement in `wasm/1`.
+5. In Alternera, change the four packages' requirement in
+   `config/plugin_packages.exs` and update its `mix.lock` once they are on
+   Hex.
 
 ## Publishing
 
