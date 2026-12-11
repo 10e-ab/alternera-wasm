@@ -82,6 +82,26 @@ dependencies to `~> <version>`. The framework goes first:
 2. `alternera_plugin_javascript`, `alternera_plugin_lua54`,
    `alternera_plugin_wasm_module`
 
+Each command below runs from the repository root and fetches the package's
+dependencies first: `mix hex.publish` stops with "the dependency is not
+available" in a package whose dependencies were never fetched there.
+
 ```bash
-cd alternera_plugin_wasm_framework && ALTERNERA_WASM_PUBLISH=1 mix hex.publish
+cd alternera_plugin_wasm_framework && ALTERNERA_WASM_PUBLISH=1 mix deps.get && ALTERNERA_WASM_PUBLISH=1 mix hex.publish
+```
+
+Once the framework is on Hex, publish the three plugins. Each fetches the
+framework from Hex: with `ALTERNERA_WASM_PUBLISH=1` it is a Hex dependency,
+which a checkout that has only built it by path does not have yet.
+
+```bash
+cd alternera_plugin_javascript && ALTERNERA_WASM_PUBLISH=1 mix deps.get && ALTERNERA_WASM_PUBLISH=1 mix hex.publish
+```
+
+```bash
+cd alternera_plugin_lua54 && ALTERNERA_WASM_PUBLISH=1 mix deps.get && ALTERNERA_WASM_PUBLISH=1 mix hex.publish
+```
+
+```bash
+cd alternera_plugin_wasm_module && ALTERNERA_WASM_PUBLISH=1 mix deps.get && ALTERNERA_WASM_PUBLISH=1 mix hex.publish
 ```
