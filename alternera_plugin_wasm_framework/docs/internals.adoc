@@ -15,6 +15,17 @@ proxy only through them.
 The step editor is shared too (<<wasm-framework-editor>>): each language
 plugin's editor is a thin LiveComponent over `PluginWasmFramework.StepEditor`.
 
+The framework's node settings (the runtime, the host program's path,
+the port pool, the memory and compile limits, the cache) are its
+application env. `PluginWasmFramework.Installation` declares them for
+the SDK's `Plugin.Installation`, named by the `:installation_schema` key
+of the application's env since the package holds no plugin to carry the
+callback; the proxy checks the package's section of its installation
+settings file against it and sets the env from it before the
+application starts. The `ALTERNERA_WASM_*` variables this chapter names
+are layered over the file. None of the keys has a default in the schema:
+an absent key keeps the default the code below applies.
+
 [[wasm-framework-runtime]]
 === The runtime
 

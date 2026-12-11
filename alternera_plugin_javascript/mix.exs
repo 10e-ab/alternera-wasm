@@ -1,7 +1,7 @@
 defmodule AlterneraPluginJavascript.MixProject do
   use Mix.Project
 
-  @version "0.9.3"
+  @version "0.9.4"
   @source_url "https://github.com/10e-ab/alternera-wasm"
 
   def project do
@@ -34,8 +34,8 @@ defmodule AlterneraPluginJavascript.MixProject do
 
   defp deps do
     [
-      sdk(:alternera_plugin_sdk),
-      sdk(:alternera_plugin_editor),
+      sdk(:alternera_plugin_sdk, "~> 0.10.2"),
+      sdk(:alternera_plugin_editor, "~> 0.10.0"),
       # The WebAssembly runtime, the step and its editor this plugin runs.
       sibling(:alternera_plugin_wasm_framework),
       {:ex_doc, "~> 0.34", only: :dev, runtime: false}
@@ -75,10 +75,10 @@ defmodule AlterneraPluginJavascript.MixProject do
   # while a contract and this code change together. Overridden only from a
   # checkout, where the SDK's packages name each other by path (a Hex package
   # cannot override).
-  defp sdk(app) do
+  defp sdk(app, requirement) do
     case System.get_env("ALTERNERA_SDK_PATH") do
       unset when unset in [nil, ""] ->
-        {app, "~> 0.10.0"}
+        {app, requirement}
 
       checkout ->
         # Absolute only: Mix evaluates a package's mix.exs from that package's

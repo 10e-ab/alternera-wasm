@@ -49,6 +49,41 @@ defmodule Alternera.Plugins.WasmModule do
     max_tenant_bytes: 256 * 1_048_576
   }
 
+  # The guards on uploads, from the installation's settings file
+  # (`alternera_plugin_wasm_module:`); an absent key keeps its default.
+  @impl Alternera.Plugin
+  def installation_schema do
+    [
+      %{
+        key: "uploads_enabled",
+        type: :boolean,
+        required: false,
+        description: "Whether tenants may upload modules (default true)."
+      },
+      %{
+        key: "max_module_bytes",
+        type: :integer,
+        required: false,
+        range: {1, 1_073_741_824},
+        description: "The largest module (default 8 MiB)."
+      },
+      %{
+        key: "uploads_per_minute",
+        type: :integer,
+        required: false,
+        range: {1, 100_000},
+        description: "New modules a tenant compiles a minute on a node (default 10)."
+      },
+      %{
+        key: "max_tenant_bytes",
+        type: :integer,
+        required: false,
+        range: {1, 1_099_511_627_776},
+        description: "Bytes of a tenant's stored modules (default 256 MiB)."
+      }
+    ]
+  end
+
   @doc "The language the framework runs this step as."
   @spec language() :: Language.t()
   def language do
@@ -65,8 +100,10 @@ defmodule Alternera.Plugins.WasmModule do
 
   @doc """
   The node's guards on uploads, from the application env of
-  `:alternera_plugin_wasm_module` (`config/runtime.exs` sets them from
-  the environment): `uploads_enabled` (true), `max_module_bytes` (8 MiB),
+  `:alternera_plugin_wasm_module`, which the proxy sets from the
+  package's section of the installation settings file and the
+  `ALTERNERA_WASM_MODULE_*` variables over it (`installation_schema/0`
+  declares the keys): `uploads_enabled` (true), `max_module_bytes` (8 MiB),
   `uploads_per_minute` (10 new modules a tenant compiles a minute on
   this node) and `max_tenant_bytes` (256 MiB of a tenant's stored
   modules).
