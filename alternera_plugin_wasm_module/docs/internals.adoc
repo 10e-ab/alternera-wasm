@@ -19,7 +19,9 @@ tenant's stored files when a pipeline is saved or imported;
 (<<wasm-module-plugin-transfer>>); `file_extension/0` is `wasm`.
 
 `upload_settings/0` reads the node's guards from the application env of
-`:alternera_plugin_wasm_module`, which `config/runtime.exs` sets from
+`:alternera_plugin_wasm_module`, which the proxy sets from the
+package's section of the installation settings file (the keys
+`installation_schema/0` declares), with these variables over it:
 `ALTERNERA_WASM_MODULE_UPLOADS_ENABLED` (`uploads_enabled`, default
 true), `ALTERNERA_WASM_MODULE_MAX_BYTES` (`max_module_bytes`, 8 MiB),
 `ALTERNERA_WASM_MODULE_UPLOADS_PER_MINUTE` (`uploads_per_minute`, 10 new

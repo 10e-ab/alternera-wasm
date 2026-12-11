@@ -66,7 +66,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   loads the shipped modules (`preload/1`) before it serves.
 
   The application env keys, with their defaults: `port_min` (the slot
-  limit, `Slots.limit/0`), `port_max` (four times `port_min`),
+  limit, `Slots.limit/0`), `port_max` (four times `port_min`, never below it),
   `port_tenant_max` (three quarters of `port_max`, at least one),
   `port_idle_ms` (60,000), `port_max_calls` (100,000), `port_max_rss_mib`
   (512).
@@ -903,7 +903,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   ## Settings
 
   defp port_min, do: setting(:port_min, Slots.limit())
-  defp port_max, do: max(setting(:port_max, 4 * port_min()), 1)
+  # Never below port_min: the warm processes fit within the limit.
+  defp port_max, do: max(setting(:port_max, 4 * port_min()), max(port_min(), 1))
 
   defp port_tenant_max,
     do: max(setting(:port_tenant_max, port_max() - div(port_max(), 4)), 1)
