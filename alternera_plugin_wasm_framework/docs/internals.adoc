@@ -514,6 +514,17 @@ written, since the guest's growth claims went back when the call ended;
 a refusal fails the step as the application's own do. The summary
 carries `memory` ("3 of 4 MiB") and `time_us`.
 
+Each failure is also logged as one warning naming the step, the
+pipeline, the tenant and the phase. Its text is the guest's own (an
+error message, a host call's failure, a value it returned), so
+`LogText.line/2` cuts it to 1,024 bytes and writes its control
+characters and the Unicode line breaks (U+0085, U+2028, U+2029)
+escaped, as for `log`: a script cannot forge a log line or write
+megabytes into one by failing. The error the step answers keeps the
+text whole. The runtimes log what they report about a module the same
+way (a compile or load failure, a host process that stopped), since that
+text can quote names an uploaded module chose.
+
 The signature reads the whole exchange (`reads_any`), the variables and
 step outputs as parts, any tenant variable, and may write a secret's
 reference; its own body is read when `reads_body` is on or the target is
@@ -540,8 +551,8 @@ alone (`Provisional.Store`, `Provisional.Calls`, `Provisional.Reads`):
 its value; one that does not resolve is `unresolved_variable`),
 `pipeline.call` (its result, or true when the callee has none; the
 script's `req`, `res` and `vars` are then the callee's), and `log` (cut
-to 1,024 bytes, control characters written escaped so a script cannot
-forge a log line, at most 50 lines a call, at info). A store value
+to 1,024 bytes, control characters written escaped by `LogText` so a
+script cannot forge a log line, at most 50 lines a call, at info). A store value
 larger than the call's memory limit is refused with
 `store_value_too_large` before it is copied in. An argument of 64 KiB or
 more is claimed against the held-bytes budget while it is decoded and

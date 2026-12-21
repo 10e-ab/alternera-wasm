@@ -74,6 +74,7 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
   alias Alternera.Plugin.Provisional.SecretReads
   alias Alternera.Plugin.Provisional.Store
   alias Alternera.PluginWasmFramework.Frame
+  alias Alternera.PluginWasmFramework.LogText
   alias Alternera.PluginWasmFramework.Uses
 
   @max_log_bytes 1024
@@ -388,7 +389,7 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
     if state.logged >= @max_log_lines do
       {:ok, [], %{state | dropped_logs: state.dropped_logs + 1}}
     else
-      text = text |> SecretReads.scrub(state.marks) |> cut(@max_log_bytes) |> one_line()
+      text = text |> SecretReads.scrub(state.marks) |> LogText.line(@max_log_bytes)
 
       Logger.info(
         "Language step #{Map.get(state.context, :step)} of pipeline " <>
@@ -551,27 +552,4 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
   # included, as it is.
   defp call_result(nil), do: true
   defp call_result(result), do: result
-
-  # A line break or other control character in a guest's log text is
-  # written escaped, so a script cannot forge a log line of its own.
-  defp one_line(text),
-    do: String.replace(text, ~r/[\x00-\x1f\x7f]/, &escape_control/1)
-
-  defp escape_control("\n"), do: "\\n"
-  defp escape_control("\r"), do: "\\r"
-  defp escape_control("\t"), do: "\\t"
-  defp escape_control(<<byte>>), do: "\\x" <> Base.encode16(<<byte>>)
-
-  defp cut(text, max) when byte_size(text) <= max, do: text
-
-  defp cut(text, max) do
-    # On a character boundary: a cut through a UTF-8 sequence would leave
-    # bytes the log cannot show.
-    text
-    |> binary_part(0, max)
-    |> String.chunk(:valid)
-    |> Enum.filter(&String.valid?/1)
-    |> Enum.join()
-    |> Kernel.<>("…")
-  end
 end
