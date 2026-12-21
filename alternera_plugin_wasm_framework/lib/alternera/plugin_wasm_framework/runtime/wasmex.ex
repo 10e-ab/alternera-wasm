@@ -52,6 +52,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Wasmex do
 
   alias Alternera.Plugin.Host
   alias Alternera.PluginWasmFramework.Frame
+  alias Alternera.PluginWasmFramework.LogText
   alias Alternera.PluginWasmFramework.Runtime
   alias Alternera.PluginWasmFramework.Slots
   alias Wasmex.Engine
@@ -141,7 +142,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Wasmex do
 
       {:error, reason} ->
         # The runtime's reason names its own internals: logged, not shown.
-        Logger.warning("A WebAssembly module did not compile: #{reason}")
+        Logger.warning("A WebAssembly module did not compile: #{LogText.line(to_string(reason))}")
         {:error, "the module does not compile"}
     end
   end

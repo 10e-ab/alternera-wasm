@@ -50,6 +50,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
 
   alias Alternera.Plugin.Host
   alias Alternera.PluginWasmFramework.Frame
+  alias Alternera.PluginWasmFramework.LogText
   alias Alternera.PluginWasmFramework.Modules
   alias Alternera.PluginWasmFramework.Runtime
   alias Alternera.PluginWasmFramework.Runtime.Port.Compiler
@@ -192,7 +193,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
         {:timeout, no_stats(), call.host.state}
 
       {:error, reason} ->
-        Logger.error("A WebAssembly call could not run: #{reason}")
+        Logger.error("A WebAssembly call could not run: #{shown(reason)}")
         {{:error, {:trap, "the runtime is unavailable"}}, no_stats(), call.host.state}
     end
   end
@@ -264,7 +265,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
           {result(kind, payload, call), %{memory_bytes: memory, guest_us: 0}, call}
 
         {:stopped, reason, call} ->
-          Logger.error("A WebAssembly host process stopped in a call: #{reason}")
+          Logger.error("A WebAssembly host process stopped in a call: #{shown(reason)}")
           {{:error, {:trap, "the runtime stopped unexpectedly"}}, no_stats(), call}
 
         {:timeout, call} ->
@@ -285,13 +286,16 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
         run(call, port, os_pid, :again)
 
       {:error, reason} ->
-        Logger.error("A WebAssembly host could not load #{module.digest}: #{reason}")
+        Logger.error("A WebAssembly host could not load #{module.digest}: #{shown(reason)}")
         {{:error, {:trap, "the runtime could not load the module"}}, no_stats(), call}
 
       {:no_answer, reason} ->
         # The host may still answer; that late frame would reach the
         # port's next owner in the middle of its call. The process goes.
-        Logger.error("A WebAssembly host did not load #{module.digest}; killing it: #{reason}")
+        Logger.error(
+          "A WebAssembly host did not load #{module.digest}; killing it: #{shown(reason)}"
+        )
+
         kill(port, os_pid)
         {:timeout, no_stats(), call}
     end
@@ -507,4 +511,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
 
   defp now_us, do: System.monotonic_time(:microsecond)
   defp now, do: System.monotonic_time(:millisecond)
+
+  # A reason the host program gave can quote what an uploaded module
+  # holds (an import's name in a load error), so it is logged cut and on
+  # one line, as a guest's own text is.
+  defp shown(reason), do: reason |> to_string() |> LogText.line()
 end

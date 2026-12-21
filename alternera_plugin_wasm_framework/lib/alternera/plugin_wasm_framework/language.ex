@@ -205,6 +205,7 @@ defmodule Alternera.PluginWasmFramework.Language do
   alias Alternera.Plugin.Variables
   alias Alternera.PluginWasmFramework.Frame
   alias Alternera.PluginWasmFramework.HostCalls
+  alias Alternera.PluginWasmFramework.LogText
   alias Alternera.PluginWasmFramework.MemoryLimit
   alias Alternera.PluginWasmFramework.Modules
   alias Alternera.PluginWasmFramework.Runtime
@@ -263,6 +264,8 @@ defmodule Alternera.PluginWasmFramework.Language do
 
   @max_name_bytes 255
   @max_source_bytes 64 * 1024
+  # The most of a failure's text one warning in the node's log carries.
+  @max_warning_bytes 1024
   # The runtime's deadline is the step's time left less this: a call
   # ends a little after its deadline (wasmex answers nothing at a
   # timeout and `Runtime.Wasmex` waits 50 ms past it; `Runtime.Port`
@@ -1680,11 +1683,15 @@ defmodule Alternera.PluginWasmFramework.Language do
   defp failure_text({:error, {:trap, message}}), do: trap_text(message)
   defp failure_text(other), do: inspect(other)
 
+  # `what` carries text the guest chose (its error message, a host call's
+  # failure, a value it returned), so it is cut and kept on one line as the
+  # `log` host call's text is: a script cannot forge a log line or write
+  # megabytes into one by failing.
   defp warn(lang, context, what) do
     Logger.warning(
       "#{lang.name} step #{Map.get(context, :step)} of pipeline #{inspect(Map.get(context, :pipeline_name))} " <>
         "(#{Map.get(context, :pipeline_id)}), tenant #{Map.get(context, :tenant_id)}, " <>
-        "#{Map.get(context, :phase)}: the script #{what}"
+        "#{Map.get(context, :phase)}: the script #{LogText.line(what, @max_warning_bytes)}"
     )
   end
 end

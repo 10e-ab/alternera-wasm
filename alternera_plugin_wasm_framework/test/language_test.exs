@@ -6,6 +6,8 @@ defmodule Alternera.PluginWasmFramework.LanguageTest do
   """
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Alternera.Plugin.Provisional.Store
   alias Alternera.Plugin.Test, as: PluginTest
   alias Alternera.Plugin.SettingError
@@ -258,6 +260,36 @@ defmodule Alternera.PluginWasmFramework.LanguageTest do
         assert message =~ "fail: the status must be a whole number from 100 to 599"
         assert message =~ status
       end
+    end
+  end
+
+  describe "the node's log" do
+    test "a guest's error text is logged on one line, its control characters escaped" do
+      log =
+        capture_log(fn ->
+          assert {:error, :script_error, _text} =
+                   run(
+                     %{"source" => "error 1 first\n12:00:00.000 [warning] forged\r\x01"},
+                     :request_body,
+                     "body"
+                   )
+        end)
+
+      assert log =~ ~S(first\n12:00:00.000 [warning] forged\r\x01)
+      refute log =~ "\n12:00:00.000 [warning] forged"
+    end
+
+    test "a guest's error text is cut to 1 KiB in the log" do
+      long = String.duplicate("A", 60_000)
+
+      log =
+        capture_log(fn ->
+          assert {:error, :script_error, _text} =
+                   run(%{"source" => "error 1 " <> long}, :request_body, "body")
+        end)
+
+      assert log =~ String.duplicate("A", 1000) <> "…"
+      refute log =~ String.duplicate("A", 1025)
     end
   end
 

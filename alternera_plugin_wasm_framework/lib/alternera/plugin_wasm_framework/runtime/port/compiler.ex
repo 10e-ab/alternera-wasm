@@ -32,6 +32,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
 
   require Logger
 
+  alias Alternera.PluginWasmFramework.LogText
   alias Alternera.PluginWasmFramework.Runtime.Port.Binary
 
   @default_timeout_ms 120_000
@@ -212,7 +213,10 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
     do: {:error, "the module does not export #{names |> String.split(",") |> Enum.join(", ")}"}
 
   defp answer("error compile " <> reason, _out, digest) do
-    Logger.warning("A WebAssembly module (#{short(digest)}) did not compile: #{reason}")
+    Logger.warning(
+      "A WebAssembly module (#{short(digest)}) did not compile: #{LogText.line(reason)}"
+    )
+
     {:error, "the module does not compile"}
   end
 
@@ -227,19 +231,25 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
 
     Logger.warning(
       "A WebAssembly module's (#{short(digest)}) interface version could not be read: " <>
-        "#{kind} #{reason}"
+        "#{kind} #{LogText.line(reason)}"
     )
 
     {:error, "the module's interface version could not be read: #{inspect(kind)}"}
   end
 
   defp answer("error " <> reason, _out, digest) do
-    Logger.warning("A WebAssembly module (#{short(digest)}) could not be prepared: #{reason}")
+    Logger.warning(
+      "A WebAssembly module (#{short(digest)}) could not be prepared: #{LogText.line(reason)}"
+    )
+
     {:error, "the module's interface version could not be read: it could not be instantiated"}
   end
 
   defp answer(other, _out, digest) do
-    Logger.error("The WebAssembly host answered a compile of #{short(digest)} with #{other}")
+    Logger.error(
+      "The WebAssembly host answered a compile of #{short(digest)} with #{LogText.line(other)}"
+    )
+
     {:error, "the module does not compile"}
   end
 
