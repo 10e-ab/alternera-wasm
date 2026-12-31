@@ -4,7 +4,7 @@ defmodule Alternera.PluginWasmFramework.PortPoolFairnessTest do
   parked calls (a guest waiting on a host call keeps its process) cannot
   hold every process while another tenant's calls time out.
 
-  Serial: it shrinks the node's pool (`port_max`) and drains it.
+  Serial: it shrinks the node's pool (`port_min`, `port_max`) and drains it.
   """
   use ExUnit.Case, async: false
 
@@ -23,7 +23,11 @@ defmodule Alternera.PluginWasmFramework.PortPoolFairnessTest do
   @wasm_path Path.expand("fixtures/test_guest.wasm", __DIR__)
 
   setup do
-    before = Map.new([:port_max, :port_tenant_max], &{&1, Application.get_env(@app, &1)})
+    before =
+      Map.new([:port_min, :port_max, :port_tenant_max], &{&1, Application.get_env(@app, &1)})
+
+    # The pool is never smaller than port_min, which follows the core count.
+    Application.put_env(@app, :port_min, 4)
     Application.put_env(@app, :port_max, 4)
     empty_pool()
 

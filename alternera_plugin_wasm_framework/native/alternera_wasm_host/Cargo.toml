@@ -6,10 +6,14 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-# Pinned to the version wasmex 0.18.1 carries, so both runtimes accept
-# the same modules.
-wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "pooling-allocator", "runtime", "std", "parallel-compilation", "gc", "gc-drc"] }
-wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p1"] }
+# Pinned to the patch release of the major version wasmex 0.18.1 carries
+# (51.0.0), so both runtimes accept the same modules. 51.0.1 and 51.0.2 are
+# security releases (Cranelift miscompilations, a fuel bypass); raise this
+# with each one. A module compiled by one patch release may not load in
+# another (51.0.2 has a compiler setting 51.0.0 does not know): compiled
+# files are named by the program's fingerprint, so they never meet.
+wasmtime = { version = "=51.0.2", default-features = false, features = ["cranelift", "pooling-allocator", "runtime", "std", "parallel-compilation", "gc", "gc-drc"] }
+wasmtime-wasi = { version = "=51.0.2", default-features = false, features = ["p1"] }
 libc = "0.2"
 
 [profile.release]
