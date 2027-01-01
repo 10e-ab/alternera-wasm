@@ -70,7 +70,9 @@ defmodule Alternera.PluginWasmFramework.Runtime do
   What one call may use: wall-clock milliseconds and bytes of guest
   memory, optionally the `tenant` the call runs for, which the node's
   limit on guests running at once shares its slots between
-  (`PluginWasmFramework.Slots`; a call with none counts under `nil`), and
+  (`PluginWasmFramework.Slots`; a call with none counts under `nil`),
+  `grace_ms`: how long past `timeout_ms` the caller can wait for a runtime
+  that does not answer before it must have given up (`Runtime.Port`), and
   `claim`: whether the guest's memory past a free floor is claimed against
   the application's held-bytes budget as it grows (default false).
   """
@@ -78,6 +80,7 @@ defmodule Alternera.PluginWasmFramework.Runtime do
           required(:timeout_ms) => pos_integer(),
           required(:memory_bytes) => pos_integer(),
           optional(:tenant) => term(),
+          optional(:grace_ms) => pos_integer(),
           optional(:claim) => boolean()
         }
 

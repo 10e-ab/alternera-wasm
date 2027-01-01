@@ -267,9 +267,13 @@ loads it and calls once more.
 
 `Runtime.Port.Pool` owns the processes. `checkout/2` makes the caller
 the port's owner (`Port.connect/2`), so a call reads and writes the pipe
-itself, with no relay; the port is linked to its owner, so an owner
-killed in mid-call closes the port and the process reads end of file and
-exits. The pool starts `port_min` processes (default the slot limit;
+itself, with no relay. The owner is not linked to the port: a write to a
+host that just died ends the port with `:epipe`, an exit signal that would
+take the owner along, which may be a client's connection
+(<<wasm-framework-inline>>). The call monitors the port, and the pool
+monitors the holder from its checkout to its checkin: one killed in
+mid-call has its port closed by the pool, and the process reads end of file
+and exits. The pool starts `port_min` processes (default the slot limit;
 the proxy's `config/test.exs` sets 1, and `port_max` to four times the
 schedulers, since its suite runs in several VMs at once) when warmed (the application warms it when the runtime is `Runtime.Port`
 at boot), grows on demand to `port_max` (four times `port_min`), closes
@@ -304,13 +308,16 @@ holds at most `port_tenant_max` processes (three quarters of
 its own to end, even with processes idle, and the pool grows only for
 the waiting calls a new process could serve. So one tenant's parked or
 slow calls cannot hold every process while another tenant's time out. A call made while a holder up the caller's chain
-(`$callers`) is parked in a host call runs on that holder's port
+(`$callers`) is parked in a `pipeline.call` runs on that holder's port
 (`Pool.held_port/0`), in a second instance of the same process, so one
 request holds one process whatever its depth. The pool's table keeps a
 row per holder and port, `{{pid, port}, depth, state}`: `depth` counts
 the calls stacked in the process (the holder's own is 1, each borrow one
 more), `state` is `:busy` while the call at that depth drives the port
-and `:lendable` while it is parked in a host call (`Pool.lend/3`). A
+and `:lendable` while it is parked in a `pipeline.call` (`Pool.lend/3`).
+No other host call lends it: an Async step's run has the phase's process
+among its callers and may outlast every step there, so a later step's store
+read would otherwise give its process away to that run and wait for it. A
 borrower takes a lendable port by moving its row one depth deeper and
 `:busy` in one ETS operation, so two borrowers never share it, and a
 caller whose holder's guest is running is lent nothing and checks out a
@@ -329,6 +336,11 @@ a time-out. A
 holder's rows go when its port does, so a step's task killed mid-call
 leaves none.
 
+A pool that crashes takes its idle processes along. Those held go on with
+their calls, and `checkin/1` closes the port when its pool is gone. The next
+pool finds them by the host program's path as it starts and watches each
+until it is closed, so one whose holder dies first is closed too.
+
 A host function that raises or exits leaves its guest waiting for an
 answer that will not come: the process is killed, the call's slot and
 claims go back, the port is closed rather than checked in, and the
@@ -336,9 +348,16 @@ error goes on to the caller.
 
 The host stops a guest at its deadline and answers a time-out; past the
 deadline the node cancels a host call it cannot resume, and kills the OS
-process when no result came 250 ms after the deadline, or after its last
-answer to the host when a host call ended past the deadline, then
-drains the port. A module reloaded after "not loaded" waits for the load
+process when no result came within the call's `grace_ms` after the deadline
+(150 ms; a language step gives three quarters of its margin, so the step
+still ends in its own time), or within 50 ms of its last
+answer to the host when a host call ended past the deadline. The kill runs
+in a process of its own and the port is closed at once, so the caller waits
+for neither, and what the port sent before is dropped from its mailbox.
+A write obeys the same limit: a host that has not read what it was sent
+before makes the port busy, which would suspend an ordinary write for as long
+as that lasts, so `Protocol.send_frame/3` tries each millisecond until the
+call gives up on its result. A module reloaded after "not loaded" waits for the load
 no longer than the call's time left; a load with no answer by then is a
 time-out, and the process is killed rather than checked in, since its
 late `l` would reach the next owner's call. A process that dies in mid-call is a trap saying the runtime
@@ -461,7 +480,8 @@ its `.wasm`, its starters, and for the step editor its code editor
 mode, its help, its format worker and its editor module
 (<<wasm-framework-editor>>).
 The plugin declares `directional: true, stoppable: true, run_in_task:
-true, body_handles: true`, and implements `Plugin.Provisional.Editing`:
+true, body_handles: true`, and JavaScript and Lua 5.4 `inline: true` beside
+them (<<wasm-framework-inline>>), and implements `Plugin.Provisional.Editing`:
 `initial_settings/1` from `Language.initial_settings/2`, the starter of
 the side, which the pipeline editor gives a step just added, and
 `configuration_toggle?/0` true.
@@ -540,6 +560,42 @@ not exported, which reads as no stores: a store the script alone writes
 may draw the "nothing writes it" warning, and a store rename does not
 reach a source. `tenant_vars_unseen?/1` is true for a step with a source,
 and `own_heap?/0` true, since the guest's memory is outside the BEAM's.
+
+[[wasm-framework-inline]]
+=== A step without a task
+
+The runner runs a `run_in_task: true` step in a task of its own, which it can
+kill. JavaScript and Lua 5.4 also declare `inline: true`, and
+`Language.inline?/1` says for a step's prepared settings whether it keeps
+that promise: then the runner calls it in the process that runs the phase,
+which on HTTP/1.1 may be the client's connection, and nothing can stop it
+there. It holds on the port runtime, for a script whose source neither
+contains `pipeline`, since a called pipeline's steps promised nothing, nor
+lists a store (it contains `store` and the word `list`), since a list may
+read 1,000 values of any size. A script without `pipeline`
+is not given pipeline calls at all, so one that builds the name as it runs
+fails with `unavailable` instead of reaching one. On wasmex the promise is
+not made: its caller notices a missed deadline a second late. The step of an
+uploaded module makes none, since its module may have to be read and compiled
+on first use.
+
+What keeps the promise:
+
+* the waits for a process and for a slot, the guest, and a host that does not
+  answer all end within the step's `time_left_ms` (<<wasm-framework-port>>);
+* the guest gets what the waits before it left of the step's time: for the
+  body, for the module and for room in the held-bytes budget;
+* the language module is compiled when its package starts. When that failed,
+  or its compiled file is gone, a step waits for the compile
+  (`Modules.load_within/3`) no longer than it has, then fails with
+  `module_not_ready` while the compile goes on for the next one. Steps that
+  miss together wait for one compile, and a compile that failed is not tried
+  again for five seconds (`Modules.Loads`);
+* a reply of 1 MiB or more is decoded in a task that ends with the step's
+  time (`Apart`), since a script can answer as much as its memory limit
+  holds; so are a host call's argument and answer of that size;
+* nothing is left behind: no link to the port, its monitor ended, its late
+  messages dropped.
 
 [[wasm-framework-host-calls]]
 === Host calls

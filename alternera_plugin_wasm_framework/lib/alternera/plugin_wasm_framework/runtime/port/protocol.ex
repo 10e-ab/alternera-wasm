@@ -103,16 +103,30 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
   def decode(other), do: {:unknown, other}
 
   @doc """
-  Sends `frame`; false when the port is closed (the host died, or was
-  killed by another call on it).
+  Sends `frame`; `:closed` when the port is (the host died, or was killed by
+  another call on it). A host that has not read what it was sent before makes
+  the port busy, and an ordinary write would then suspend the caller for as
+  long as that lasts: this one waits until `deadline` (monotonic ms) and
+  answers `:timeout`, the frame not sent.
   """
-  @spec send_frame(port(), iodata()) :: boolean()
-  def send_frame(port, frame) do
-    Port.command(port, frame)
-    true
+  @spec send_frame(port(), iodata(), integer()) :: :ok | :closed | :timeout
+  def send_frame(port, frame, deadline) do
+    cond do
+      Port.command(port, frame, [:nosuspend]) ->
+        :ok
+
+      now() >= deadline ->
+        :timeout
+
+      true ->
+        Process.sleep(1)
+        send_frame(port, frame, deadline)
+    end
   rescue
-    ArgumentError -> false
+    ArgumentError -> :closed
   end
+
+  defp now, do: System.monotonic_time(:millisecond)
 
   @doc """
   Loads a compiled module into the port this process owns and waits for
@@ -120,28 +134,36 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
   in time: the host may still answer, so the process must not serve
   another call.
   """
-  @spec load_into(port(), binary(), boolean(), Path.t(), timeout()) ::
+  @spec load_into(port(), binary(), boolean(), Path.t(), non_neg_integer()) ::
           :ok | {:error, String.t()} | {:no_answer, String.t()}
-  def load_into(port, raw, pinned?, path, timeout \\ 30_000) do
-    if send_frame(port, load(raw, pinned?, path)) do
-      receive do
-        {^port, {:data, <<"l", _::binary>> = frame}} ->
-          case decode(frame) do
-            {:loaded, _initialize?} -> :ok
-            {:load_failed, reason} -> {:error, reason}
-          end
+  def load_into(port, raw, pinned?, path, timeout \\ 30_000) when is_integer(timeout) do
+    case send_frame(port, load(raw, pinned?, path), now() + timeout) do
+      :ok -> loaded(port, timeout)
+      :closed -> {:error, "the host's port is closed"}
+      :timeout -> {:no_answer, "the host read nothing for #{timeout} ms"}
+    end
+  end
 
-        {^port, {:exit_status, status}} ->
-          {:error, "the host exited with status #{status}"}
+  defp loaded(port, timeout) do
+    receive do
+      {^port, {:data, <<"l", _::binary>> = frame}} ->
+        case decode(frame) do
+          {:loaded, _initialize?} -> :ok
+          {:load_failed, reason} -> {:error, reason}
+        end
 
-        # Only for an owner that traps exits (the pool's starter).
-        {:EXIT, ^port, reason} ->
-          {:error, "the host's port closed (#{inspect(reason)})"}
-      after
-        timeout -> {:no_answer, "the host did not answer a load within #{timeout} ms"}
-      end
-    else
-      {:error, "the host's port is closed"}
+      {^port, {:exit_status, status}} ->
+        {:error, "the host exited with status #{status}"}
+
+      # For an owner that monitors the port (`Runtime.Port`).
+      {:DOWN, _monitor, :port, ^port, _reason} ->
+        {:error, "the host's port closed"}
+
+      # Only for an owner that traps exits (the pool's starter).
+      {:EXIT, ^port, reason} ->
+        {:error, "the host's port closed (#{inspect(reason)})"}
+    after
+      timeout -> {:no_answer, "the host did not answer a load within #{timeout} ms"}
     end
   end
 end

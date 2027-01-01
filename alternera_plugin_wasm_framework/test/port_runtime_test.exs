@@ -49,7 +49,7 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
 
     host = %{
       state: 0,
-      call: fn "kit.op", _arg, n ->
+      call: fn "pipeline.call", _arg, n ->
         [{port, _depth, _state}] = Pool.rows(self())
         {{:ok, reply}, _stats, nil} = call(prepared, "return inner")
         send(test, {:nested, port, Pool.rows(self())})
@@ -59,7 +59,7 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
       body: fn _which, _offset, _len, n -> {:none, n} end
     }
 
-    {{:ok, reply}, _stats, 1} = call(prepared, ~s(host kit.op []), @limits, host)
+    {{:ok, reply}, _stats, 1} = call(prepared, ~s(host pipeline.call []), @limits, host)
     assert {:returned, {:json, ["inner"]}, nil, %{}} = Frame.decode_reply(reply)
     assert_received {:nested, port, [{port, 1, :lendable}]}
   end
@@ -70,7 +70,7 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
 
     host = %{
       state: nil,
-      call: fn "kit.op", _arg, state ->
+      call: fn "pipeline.call", _arg, state ->
         holder = self()
         [{port, 1, _state}] = Pool.rows(holder)
 
@@ -91,9 +91,50 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
       body: fn _which, _offset, _len, state -> {:none, state} end
     }
 
-    {{:ok, reply}, _stats, nil} = call(prepared, ~s(host kit.op []), @limits, host)
+    {{:ok, reply}, _stats, nil} = call(prepared, ~s(host pipeline.call []), @limits, host)
     assert {:returned, {:json, ["from task"]}, nil, %{}} = Frame.decode_reply(reply)
     assert_received {:borrowed, _holder}
+  end
+
+  test "a task that outlives a store call of its starter does not get its process",
+       %{prepared: prepared} do
+    test = self()
+
+    # An Async step's run has the phase's process among its callers, and a
+    # later step of that process is in a host call of its own.
+    host = %{
+      state: nil,
+      call: fn "store.get", _arg, state ->
+        [{port, 1, :busy}] = Pool.rows(self())
+
+        Task.start(fn ->
+          slow = %{
+            state: nil,
+            call: fn _op, _arg, state ->
+              send(test, {:running, port, Pool.rows(self())})
+              Process.sleep(700)
+              {{:ok, "[]"}, state}
+            end,
+            body: fn _which, _offset, _len, state -> {:none, state} end
+          }
+
+          send(test, {:async, call(prepared, ~s(host kit.op []), @limits, slow)})
+        end)
+
+        assert_receive {:running, ^port, [{own, 1, :busy}]}, 2_000
+        assert own != port
+        {{:ok, "[]"}, state}
+      end,
+      body: fn _which, _offset, _len, state -> {:none, state} end
+    }
+
+    {{:ok, _reply}, _stats, nil} = call(prepared, "return warm")
+    limits = %{@limits | timeout_ms: 2_000}
+    {us, result} = :timer.tc(fn -> call(prepared, ~s(host store.get []), limits, host) end)
+    assert {{:ok, _reply}, _stats, nil} = result
+    refute_received {:async, _result}
+    assert us < 2_000_000
+    assert_receive {:async, {{:ok, _reply}, _stats, nil}}, 3_000
   end
 
   test "nested calls go eight deep on one process", %{prepared: prepared} do
@@ -101,8 +142,8 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
       fn host, depth ->
         %{
           state: nil,
-          call: fn "kit.op", _arg, state ->
-            source = if depth < 8, do: ~s(host kit.op []), else: "return deepest"
+          call: fn "pipeline.call", _arg, state ->
+            source = if depth < 8, do: ~s(host pipeline.call []), else: "return deepest"
             {{:ok, reply}, _stats, nil} = call(prepared, source, @limits, host.(host, depth + 1))
 
             text =
@@ -117,7 +158,9 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
         }
       end
 
-    {{:ok, reply}, _stats, nil} = call(prepared, ~s(host kit.op []), @limits, host.(host, 1))
+    {{:ok, reply}, _stats, nil} =
+      call(prepared, ~s(host pipeline.call []), @limits, host.(host, 1))
+
     assert {:returned, {:json, ["deepest"]}, nil, %{}} = Frame.decode_reply(reply)
   end
 
@@ -166,6 +209,75 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
 
   # A port's monitor says `:normal` however its process ended: the holder's
   # line is the one that says what happened, and the pool adds none.
+  # What a call leaves in the process that made it: a client's connection,
+  # when its step runs inline.
+  defp held_by_process do
+    for key <- [:links, :monitors, :message_queue_len], do: Process.info(self(), key)
+  end
+
+  test "a host killed while the caller is about to write to it does not take the caller along",
+       %{prepared: prepared} do
+    before = held_by_process()
+
+    host = %{
+      state: nil,
+      call: fn _op, _arg, state ->
+        [{port, _depth, _state}] = Pool.rows(self())
+        {:os_pid, os_pid} = Port.info(port, :os_pid)
+        refute port in elem(Process.info(self(), :links), 1)
+        # Not waited for: the answer is written to a host just gone.
+        Compiler.kill(os_pid)
+        {{:ok, Jason.encode!([String.duplicate("x", 1_000_000)])}, state}
+      end,
+      body: fn _which, _offset, _len, state -> {:none, state} end
+    }
+
+    # This test traps no exits: an exit signal from a port would end it.
+    for _n <- 1..20 do
+      assert {{:error, {:trap, "the runtime stopped unexpectedly"}}, _stats, nil} =
+               call(prepared, ~s(host kit.op []), @limits, host)
+    end
+
+    assert held_by_process() == before
+  end
+
+  test "a host that does not answer is given up on within the grace, leaving nothing behind",
+       %{prepared: prepared} do
+    before = held_by_process()
+    test = self()
+
+    host = %{
+      state: nil,
+      call: fn _op, _arg, state ->
+        [{port, _depth, _state}] = Pool.rows(self())
+        {:os_pid, os_pid} = Port.info(port, :os_pid)
+        {_out, 0} = System.cmd("kill", ["-STOP", Integer.to_string(os_pid)])
+        send(test, {:stopped, port, os_pid})
+        {{:ok, "[]"}, state}
+      end,
+      body: fn _which, _offset, _len, state -> {:none, state} end
+    }
+
+    limits = Map.merge(@limits, %{timeout_ms: 300, grace_ms: 40})
+    {us, result} = :timer.tc(fn -> call(prepared, ~s(host kit.op []), limits, host) end)
+
+    assert {:timeout, _stats, nil} = result
+    assert us >= 340_000
+    assert us < 600_000
+    assert_received {:stopped, port, os_pid}
+    assert Port.info(port) == nil
+    assert held_by_process() == before
+    wait_until(fn -> not Compiler.alive_pid?(os_pid) end)
+  end
+
+  defp wait_until(check, left \\ 200) do
+    cond do
+      check.() -> :ok
+      left == 0 -> flunk("still not so after two seconds")
+      true -> Process.sleep(10) && wait_until(check, left - 1)
+    end
+  end
+
   test "a host process that dies mid-call is logged once, without the monitor's reason",
        %{prepared: prepared} do
     host = %{
@@ -247,7 +359,7 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
         [{port, _depth, _state}] = Pool.rows(self())
         {:os_pid, os_pid} = Port.info(port, :os_pid)
         send(test, {:os_pid, os_pid})
-        # Past the deadline and the 250 ms backstop after it.
+        # Past the deadline and the 150 ms grace after it.
         Process.sleep(1_200)
         {{:ok, "[]"}, state}
       end,
@@ -284,7 +396,7 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
       call: fn _op, _arg, state ->
         [{port, _depth, _state}] = Pool.rows(self())
         send(test, {:port, port})
-        Task.start(fn -> call(prepared, ~s(host kit.op []), @limits, task_host) end)
+        Task.start(fn -> call(prepared, ~s(host pipeline.call []), @limits, task_host) end)
         assert_receive :task_parked, 2_000
         {{:ok, "[]"}, state}
       end,
@@ -296,7 +408,7 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         assert {:timeout, _stats, nil} =
-                 call(prepared, ~s(host kit.op []), %{@limits | timeout_ms: 400}, host)
+                 call(prepared, ~s(host pipeline.call []), %{@limits | timeout_ms: 400}, host)
 
         assert_received {:port, port}
         # Closed as the call answers: the pool never holds it idle.
@@ -328,7 +440,7 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
       call: fn _op, _arg, state ->
         # Not awaited, as an Async step's task outlives what started it.
         Task.start(fn ->
-          send(test, {:task, call(prepared, ~s(host kit.op []), @limits, task_host)})
+          send(test, {:task, call(prepared, ~s(host pipeline.call []), @limits, task_host)})
         end)
 
         assert_receive :task_parked, 2_000
@@ -337,7 +449,7 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
       body: fn _which, _offset, _len, state -> {:none, state} end
     }
 
-    {{:ok, reply}, _stats, nil} = call(prepared, ~s(host kit.op []), @limits, host)
+    {{:ok, reply}, _stats, nil} = call(prepared, ~s(host pipeline.call []), @limits, host)
     assert {:returned, {:json, ["holder"]}, nil, %{}} = Frame.decode_reply(reply)
     assert_receive {:task, {{:ok, task_reply}, _stats, nil}}, 2_000
     assert {:returned, {:json, ["task"]}, nil, %{}} = Frame.decode_reply(task_reply)

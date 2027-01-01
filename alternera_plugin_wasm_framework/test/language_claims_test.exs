@@ -72,4 +72,22 @@ defmodule Alternera.PluginWasmFramework.LanguageClaimsTest do
 
     assert ClaimingHost.held() == 0
   end
+
+  test "what a claim waited comes out of the guest's time" do
+    ClaimingHost.set_budget(1_024 * 1_048_576)
+    ClaimingHost.set_wait(500)
+
+    settings = %{"direction" => "request", "source" => "loop", "reads_body" => false}
+    step = PluginTest.step!(TestLanguage, settings)
+    context = PluginTest.context(%{phase: :request, side: :request, time_left_ms: 1_000})
+    message = %{method: "GET", path: "/", headers: []}
+
+    capture_log(fn ->
+      {us, result} = :timer.tc(fn -> PluginTest.run_step(step, :request, message, context) end)
+      assert elem(result, 1) in ["timeout", :timeout]
+      assert us < 1_000_000
+    end)
+
+    assert ClaimingHost.held() == 0
+  end
 end

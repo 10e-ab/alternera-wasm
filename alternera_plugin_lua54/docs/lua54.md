@@ -173,7 +173,7 @@ decoded object's keys come out sorted, not in their order in the text;
 | `store.delete(store, key)` | Whether a key was deleted |
 | `store.list(store, opts)` | `entries, more`: `entries` an array of `{key, value, age}`, `more` true when more matched than `limit` took (100 by default, at most 1000); `prefix` |
 | `tenant.var("NAME")`, `tenant.secret("NAME")` | As in [Script](plugin-script.md#what-a-script-reads): a plain variable's value, a secret's reference |
-| `pipeline.call("name", inputs)` | Runs another pipeline of the tenant and returns its result; `req`, `res` and `vars` are then what it left, its body included |
+| `pipeline.call("name", inputs)` | Runs another pipeline of the tenant and returns its result; `req`, `res` and `vars` are then what it left, its body included. Write the word `pipeline` out in the script: one that builds the name as it runs cannot call |
 | `fail(type, message, status)` | Ends the script and fails the step with that error, as a [Fail](plugin-fail.md) step does. `type` is 1 to 64 of `a-z 0-9 _ -`, `status` a whole number from 100 to 599 or `nil`; anything else fails the step with `script_error` |
 | `log(...)` | Writes its arguments, as text and separated by spaces, to the proxy's log, at most 50 lines a run |
 | `now()`, `now("ms")`, `now("unix")` | The time now: ISO 8601 text in UTC to the second, or Unix milliseconds or seconds as integers |

@@ -20,9 +20,12 @@ defmodule Alternera.PluginWasmFramework.ClaimingHost do
     if :ets.whereis(@table) == :undefined,
       do: :ets.new(@table, [:named_table, :public, :set])
 
-    :ets.insert(@table, [{:budget, bytes}, {:held, 0}, {:claims, []}])
+    :ets.insert(@table, [{:budget, bytes}, {:held, 0}, {:claims, []}, {:wait, 0}])
     :ok
   end
+
+  @doc "Makes each claim from now on wait `ms` before it is answered."
+  def set_wait(ms), do: :ets.insert(@table, {:wait, ms})
 
   @doc "The bytes claimed and not given back."
   def held, do: :ets.lookup_element(@table, :held, 2)
@@ -32,6 +35,7 @@ defmodule Alternera.PluginWasmFramework.ClaimingHost do
 
   def claim_held_bytes(bytes, _factor) do
     [{:budget, budget}] = :ets.lookup(@table, :budget)
+    for {:wait, ms} <- :ets.lookup(@table, :wait), do: Process.sleep(ms)
     held = held()
     :ets.insert(@table, {:claims, [bytes | :ets.lookup_element(@table, :claims, 2)]})
 
