@@ -55,9 +55,10 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
   Compiles `wasm` (`digest` is its lower-case hex SHA-256) into the cache.
   The errors are `Runtime.Wasmex.prepare/1`'s texts, so what the upload
   shows does not depend on the runtime; the host's own words are logged.
+  Without `time_checks?` the compiled code never asks whether its time is up.
   """
-  @spec compile(binary(), String.t()) :: {:ok, compiled()} | {:error, String.t()}
-  def compile(wasm, digest) do
+  @spec compile(binary(), String.t(), boolean()) :: {:ok, compiled()} | {:error, String.t()}
+  def compile(wasm, digest, time_checks? \\ true) do
     with :ok <- Binary.available(),
          {:ok, print} <- Binary.fingerprint(),
          {:ok, dir} <- dir(),
@@ -71,7 +72,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
 
       try do
         with :ok <- write_input(input, wasm) do
-          case run(input, out, digest) do
+          case run(input, out, digest, time_checks?) do
             {:ok, compiled} ->
               {:ok, compiled}
 
@@ -126,8 +127,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
     )
   end
 
-  defp run(input, out, digest) do
-    case open_compile(input, out) do
+  defp run(input, out, digest, time_checks?) do
+    case open_compile(input, out, time_checks?) do
       {:ok, port, os_pid} ->
         await_compile(port, os_pid, out, digest)
 
@@ -142,7 +143,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
 
   # The binary may go between the check and the start, and the process may
   # exit before it is asked for its pid.
-  defp open_compile(input, out) do
+  defp open_compile(input, out, time_checks?) do
+    checks = ["--time-checks", if(time_checks?, do: "1", else: "0")]
+
     port =
       Port.open({:spawn_executable, Binary.path()}, [
         :binary,
@@ -150,7 +153,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Compiler do
         :use_stdio,
         {:line, 65_536},
         env: Binary.env(),
-        args: ["compile", input, out | Binary.args()]
+        args: ["compile", input, out | checks ++ Binary.args()]
       ])
 
     case Port.info(port, :os_pid) do

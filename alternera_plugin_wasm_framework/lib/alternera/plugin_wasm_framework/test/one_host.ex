@@ -44,14 +44,15 @@ defmodule Alternera.PluginWasmFramework.Test.OneHost do
         args: ["serve" | args]
       ])
 
-    :ok = Protocol.load_into(port, module.raw, pinned?, module.path)
+    :ok = Protocol.load_into(port, module, pinned?)
     %{port: port, module: module}
   end
 
   @doc """
   Runs `source` once. Options: `label` (a term; none keeps nothing), `body`,
-  `limits`, `env` (merged over a request step's), `answer` (a function of a
-  host call's operation and argument, which answers its JSON or `:cancel`).
+  `body_after` (how many ms a body read waits for its bytes), `limits`, `env`
+  (merged over a request step's), `answer` (a function of a host call's
+  operation and argument, which answers its JSON or `:cancel`).
   Answers the decoded reply, or the outcome of a call that gave none, and
   whether it ran in a kept instance.
   """
@@ -76,6 +77,7 @@ defmodule Alternera.PluginWasmFramework.Test.OneHost do
     free = Map.get(limits, :free, 0xFFFF_FFFF_FFFF_FFFF)
     call = Protocol.call(host.module.raw, "alternera_run", frame, limits, free)
     :ok = send_frame(host.port, call)
+    body = {body, Keyword.get(opts, :body_after, 0)}
     serve(host.port, body, Keyword.get(opts, :answer, fn _op, _arg -> "[]" end))
   end
 
@@ -93,8 +95,10 @@ defmodule Alternera.PluginWasmFramework.Test.OneHost do
             {outcome, reused?}
 
           {:body_read, _which, offset, len} ->
-            from = min(offset, byte_size(body))
-            piece = binary_part(body, from, min(len, byte_size(body) - from))
+            {bytes, after_ms} = body
+            Process.sleep(after_ms)
+            from = min(offset, byte_size(bytes))
+            piece = binary_part(bytes, from, min(len, byte_size(bytes) - from))
             send_frame(port, Protocol.body(piece))
             serve(port, body, answer)
 

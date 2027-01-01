@@ -142,6 +142,15 @@ defmodule Alternera.PluginWasmFramework.Runtime do
   @doc "Compiles `wasm` once, for any number of calls."
   @callback prepare(wasm :: binary()) :: {:ok, term()} | {:error, String.t()}
 
+  @doc """
+  `c:prepare/1` for a module a package ships, a language's interpreter: code
+  the operator installed, as the node's own is, whose scripts are the
+  tenants'. A runtime may leave out what it guards an uploaded module with
+  (`Runtime.Port`: the time checks in compiled code), as long as a script
+  still ends at its time and stays in its memory.
+  """
+  @callback prepare_shipped(wasm :: binary()) :: {:ok, term()} | {:error, String.t()}
+
   @doc "Runs `export` of a prepared module on `input` in an instance no other call can have left anything in."
   @callback call(
               prepared :: term(),
@@ -164,7 +173,7 @@ defmodule Alternera.PluginWasmFramework.Runtime do
   @doc "Says that `prepared` will not be called again, so what it holds can go."
   @callback discard(prepared :: term()) :: :ok
 
-  @optional_callbacks preload: 1, discard: 1
+  @optional_callbacks prepare_shipped: 1, preload: 1, discard: 1
 
   @doc """
   The configured implementation: the application env's `:runtime`, a

@@ -116,6 +116,20 @@ defmodule Alternera.Plugins.JavascriptReuseTest do
     assert {_reply, false} = run(host, "return 1")
   end
 
+  # The interpreter has no time checks of its own: these are stopped in its
+  # loop, in the runtime's memory copies, in a pattern and under a catch.
+  test "whatever a script is doing at its deadline, the process serves on", %{host: host} do
+    for source <- [
+          ~S|const t = new Uint8Array(3000000); while (true) { t.copyWithin(0, 1000000); t.fill(7) }|,
+          ~S|return /^(a+)+$/.test("a".repeat(40) + "b")|,
+          ~S|while (true) { try { while (true) throw new Error("x") } catch (e) {} }|
+        ],
+        timeout_ms <- [20, 45] do
+      assert {:timeout, _reused?} = run(host, source, limits: %{timeout_ms: timeout_ms})
+      assert {{:returned, _one, _type, _outputs}, false} = run(host, ~S|return "1"|)
+    end
+  end
+
   test "so does one cancelled inside a host call", %{host: host} do
     {_reply, false} = run(host, "return 1")
     call = ~S|return store.get("s", "k")|

@@ -106,6 +106,39 @@ defmodule Alternera.Plugins.Lua54ReuseTest do
     assert {_reply, false} = run(host, "return 1")
   end
 
+  # The interpreter has no time checks of its own: these are stopped in its
+  # loop, in the runtime's memory copies, in a pattern and under a pcall.
+  test "whatever a script is doing at its deadline, the process serves on", %{host: host} do
+    for source <- [
+          ~S|local b = ("x"):rep(3000000) while true do local s = b .. "y" end|,
+          ~S|return (("a"):rep(40)):find(("a*"):rep(40) .. "b")|,
+          ~S|while true do pcall(function() while true do error({}) end end) end|
+        ],
+        timeout_ms <- [20, 45] do
+      assert {:timeout, _reused?} = run(host, source, limits: %{timeout_ms: timeout_ms})
+      assert {{:returned, _one, _type, _outputs}, false} = run(host, ~S|return "1"|)
+    end
+  end
+
+  # A caught error is an object in a heap of the runtime's own, whose growth
+  # says nothing about the script's memory.
+  test "a script that caught an error is stopped at its deadline too", %{host: host} do
+    caught = "pcall(function() error({}) end) "
+
+    for source <- [
+          caught <> "while true do end",
+          caught <> "local t = {} while true do t[1] = (t[1] or 0) + 1 end",
+          "for i = 1, 2000 do " <> caught <> "end while true do end"
+        ] do
+      {us, result} =
+        :timer.tc(fn -> run(host, source, limits: %{timeout_ms: 100}) end)
+
+      assert {:timeout, _reused?} = result
+      assert us < 1_000_000
+      assert {{:returned, _one, _type, _outputs}, false} = run(host, ~S|return "1"|)
+    end
+  end
+
   test "so does one cancelled inside a host call", %{host: host} do
     {_reply, false} = run(host, "return 1")
     call = ~S|return store.get("s", "k")|

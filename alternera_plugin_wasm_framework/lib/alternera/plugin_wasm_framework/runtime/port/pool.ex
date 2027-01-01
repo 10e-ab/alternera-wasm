@@ -963,7 +963,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   defp load_all(port, preloads) do
     Enum.reduce_while(preloads, :ok, fn module, :ok ->
       if File.regular?(module.path) do
-        case Protocol.load_into(port, module.raw, true, module.path) do
+        case Protocol.load_into(port, module, true) do
           :ok -> {:cont, :ok}
           {_error, reason} -> {:halt, {:error, "could not load a shipped module: #{reason}"}}
         end

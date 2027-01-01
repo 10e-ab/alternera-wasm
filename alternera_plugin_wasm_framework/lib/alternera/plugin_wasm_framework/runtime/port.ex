@@ -35,9 +35,11 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
 
   A module a process has not loaded answers "not loaded" and is loaded
   from its compiled file and called again, once. When that file is gone
-  (`available?/1`) the call answers `{:error, :module_gone}`. The host interrupts a
-  guest at its deadline itself (an epoch ticker on a thread of its own) and
-  answers a time-out; past the deadline the caller cancels a host call it
+  (`available?/1`) the call answers `{:error, :module_gone}`. The host stops a
+  guest at its deadline itself, from a clock on a thread of its own, and
+  answers a time-out: an uploaded module by the time checks compiled into it, a
+  shipped one (`prepare_shipped/1`), which has none and runs faster for it, by
+  closing its memory; past the deadline the caller cancels a host call it
   cannot resume, and kills the OS process when no result came within the
   call's grace (`grace_ms` in its limits, 150 ms) after the deadline, or
   `@answered_grace_ms` after its last answer, when a host call ran past
@@ -66,7 +68,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
 
   # How long past the deadline a missing result is waited for before the
   # OS process is killed, unless the limits say (`grace_ms`): the host
-  # interrupts within 2 ms of the deadline.
+  # stops a guest within some 2 ms of the deadline, unless it loops without
+  # touching its memory in a module that has no time checks.
   @grace_ms 150
   # The same after an answer sent past the deadline, which is a cancel.
   @answered_grace_ms 50
@@ -76,30 +79,40 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   @mib 1_048_576
 
   @enforce_keys [:digest, :raw, :path, :initialize?]
-  defstruct [:digest, :raw, :path, :initialize?]
+  defstruct [:digest, :raw, :path, :initialize?, time_checks?: true]
 
-  @typedoc "A compiled module: its digest (hex and raw) and its compiled file."
+  @typedoc """
+  A compiled module: its digest (hex and raw), its compiled file and whether
+  that checks the time as it runs.
+  """
   @type t :: %__MODULE__{
           digest: String.t(),
           raw: binary(),
           path: Path.t(),
-          initialize?: boolean()
+          initialize?: boolean(),
+          time_checks?: boolean()
         }
 
   @impl Runtime
   def max_running, do: Slots.processors()
 
   @impl Runtime
-  def prepare(wasm) when is_binary(wasm) do
+  def prepare(wasm) when is_binary(wasm), do: prepare(wasm, true)
+
+  @impl Runtime
+  def prepare_shipped(wasm) when is_binary(wasm), do: prepare(wasm, false)
+
+  defp prepare(wasm, time_checks?) do
     digest = Modules.digest(wasm)
 
-    with {:ok, compiled} <- Compiler.compile(wasm, digest) do
+    with {:ok, compiled} <- Compiler.compile(wasm, digest, time_checks?) do
       {:ok,
        %__MODULE__{
          digest: digest,
          raw: Base.decode16!(digest, case: :lower),
          path: compiled.path,
-         initialize?: compiled.initialize?
+         initialize?: compiled.initialize?,
+         time_checks?: time_checks?
        }}
     end
   end
@@ -315,7 +328,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
 
     wait = max(call.deadline - now(), 1)
 
-    case Protocol.load_into(port, module.raw, Pool.preloaded?(module.raw), module.path, wait) do
+    case Protocol.load_into(port, module, Pool.preloaded?(module.raw), wait) do
       :ok ->
         run(call, port, os_pid, :again)
 
@@ -526,7 +539,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   end
 
   # No result well past the deadline: the guest is stuck where the host's
-  # interrupt does not reach, or the host is. The process goes.
+  # clock does not reach, or the host is. The process goes.
   defp backstop(call, port, os_pid) do
     Logger.error(
       "A WebAssembly host process did not answer #{now() - call.deadline} ms past its deadline; " <>
