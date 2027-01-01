@@ -1,8 +1,8 @@
 # Alternera WebAssembly plugins
 
 Pipeline steps for [Alternera](https://github.com/10e-ab/alternera) that run
-code in WebAssembly: a fresh instance per call, with a memory limit, a time
-limit and only the host calls the step allows.
+code in WebAssembly: nothing of one call reaches the next, and each has a
+memory limit, a time limit and only the host calls the step allows.
 
 | Package | What it is |
 |---|---|

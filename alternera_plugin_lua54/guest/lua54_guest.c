@@ -3,8 +3,8 @@
  * interface, version 0 (alternera_guest.h). Built by build.sh beside it into
  * ../priv/lua54.wasm.
  *
- * Every call runs in a fresh instance, so nothing one script leaves reaches
- * the next. The state, its libraries and the API prelude (prelude.lua) are
+ * A call runs in a fresh instance, or in one `alternera_reset` put back
+ * after its last call, so nothing one call leaves reaches the next. The state, its libraries and the API prelude (prelude.lua) are
  * set up once, in `alternera_preinit`, and the module's memory is
  * snapshotted after it (`wasmtime wizer`), so a call starts from a ready state; only
  * math.random's seed is set again per call (`alt_begin`). A save's check
@@ -40,6 +40,7 @@
 #include "lauxlib.h"
 #include "lua.h"
 #include "lualib.h"
+#include "lstate.h"
 
 static const char alt_prelude[] = {
 #embed "prelude.lua"
@@ -1725,6 +1726,187 @@ static __attribute__((noinline)) void clear_stack(void) {
   for (volatile char *p = (volatile char *)16; p < here - 64; p++) *p = 0;
 }
 
+/* ===================================================================== */
+/* Using an instance again                                                */
+/* ===================================================================== */
+
+/* The host may keep an instance for the next call of the same script
+ * (`alternera_reset`, alternera_guest.h). Every table a script can reach is
+ * recorded before the snapshot, with a copy of what it holds and its
+ * metatable, and put back after each call: a script's globals go, and what
+ * it changed in a library, a marker or the strings' metatable is undone. */
+#define K_PRISTINE "alternera.pristine" /* table, copy, entries, metatable or false, … */
+#define K_SCRIPT "alternera.script"     /* the last call's script, compiled */
+#define PRISTINE_FIELDS 4
+
+static int pristine_count;
+
+/* Records the table at `t` and every table it leads to. 1 is the set of
+ * tables seen, 2 the record. */
+static void note_table(lua_State *L, int t) {
+  luaL_checkstack(L, 12, NULL);
+  lua_pushvalue(L, t);
+  int seen = lua_rawget(L, 1) != LUA_TNIL;
+  lua_pop(L, 1);
+  if (seen) return;
+  lua_pushvalue(L, t);
+  lua_pushboolean(L, 1);
+  lua_rawset(L, 1);
+
+  lua_newtable(L);
+  int copy = lua_gettop(L), entries = 0;
+  lua_pushnil(L);
+  while (lua_next(L, t)) {
+    entries++;
+    lua_pushvalue(L, -2);
+    lua_insert(L, -2);
+    lua_rawset(L, copy);
+  }
+  lua_pushvalue(L, t);
+  lua_rawseti(L, 2, ++pristine_count);
+  lua_pushvalue(L, copy);
+  lua_rawseti(L, 2, ++pristine_count);
+  lua_pushinteger(L, entries);
+  lua_rawseti(L, 2, ++pristine_count);
+  if (!lua_getmetatable(L, t)) lua_pushboolean(L, 0);
+  lua_rawseti(L, 2, ++pristine_count);
+  lua_settop(L, copy - 1);
+
+  if (lua_getmetatable(L, t)) {
+    note_table(L, lua_gettop(L));
+    lua_pop(L, 1);
+  }
+  lua_pushnil(L);
+  while (lua_next(L, t)) {
+    if (lua_istable(L, -1)) note_table(L, lua_gettop(L));
+    lua_pop(L, 1);
+  }
+}
+
+static void note_pristine(lua_State *L) {
+  lua_settop(L, 0);
+  lua_newtable(L);
+  lua_newtable(L);
+  lua_pushglobaltable(L);
+  note_table(L, 3);
+  lua_settop(L, 2);
+  lua_pushliteral(L, "");
+  lua_getmetatable(L, 3);
+  note_table(L, 4);
+  static const char *markers[] = {K_NULL, K_OMIT, K_OBJECT, K_ARRAY, K_TYPED, NULL};
+  for (const char **k = markers; *k; k++) {
+    lua_settop(L, 2);
+    push_reg(L, *k);
+    note_table(L, 3);
+  }
+  lua_settop(L, 2);
+  lua_setfield(L, LUA_REGISTRYINDEX, K_PRISTINE);
+  lua_settop(L, 0);
+}
+
+/* Puts the recorded tables back. */
+static int l_restore(lua_State *L) {
+  lua_settop(L, 0);
+  push_reg(L, K_PRISTINE);
+  for (int i = 0; i < pristine_count; i += PRISTINE_FIELDS) {
+    lua_settop(L, 1);
+    lua_rawgeti(L, 1, i + 1); /* 2: the table */
+    lua_rawgeti(L, 1, i + 2); /* 3: its copy */
+    lua_rawgeti(L, 1, i + 3);
+    lua_Integer entries = lua_tointeger(L, -1), kept = 0;
+    lua_pop(L, 1);
+
+    lua_pushnil(L);
+    while (lua_next(L, 2)) { /* 4: key, 5: value, 6: the value it had */
+      lua_pushvalue(L, 4);
+      int had = lua_rawget(L, 3) != LUA_TNIL;
+      if (!lua_rawequal(L, 5, 6)) {
+        lua_pushvalue(L, 4);
+        lua_pushvalue(L, 6);
+        lua_rawset(L, 2); /* an existing key: allowed while walking */
+      }
+      kept += had;
+      lua_settop(L, 4);
+    }
+    if (kept != entries) {
+      lua_pushnil(L);
+      while (lua_next(L, 3)) {
+        lua_pushvalue(L, 4);
+        if (lua_rawget(L, 2) == LUA_TNIL) {
+          lua_pushvalue(L, 4);
+          lua_pushvalue(L, 5);
+          lua_rawset(L, 2);
+        }
+        lua_settop(L, 4);
+      }
+    }
+
+    lua_settop(L, 3);
+    lua_rawgeti(L, 1, i + 4); /* 4: its metatable, or false */
+    if (!lua_getmetatable(L, 2)) lua_pushboolean(L, 0);
+    if (!lua_rawequal(L, 4, 5)) {
+      lua_settop(L, 4);
+      if (!lua_toboolean(L, 4)) {
+        lua_pop(L, 1);
+        lua_pushnil(L);
+      }
+      lua_setmetatable(L, 2);
+    }
+  }
+
+  /* What the glue and the prelude keep of a call. */
+  lua_newtable(L);
+  lua_setfield(L, LUA_REGISTRYINDEX, K_ENCODED);
+  lua_newtable(L);
+  lua_setfield(L, LUA_REGISTRYINDEX, K_SHAPES);
+  shapes_count = 0;
+  push_reg(L, K_API);
+  lua_getfield(L, -1, "forget");
+  lua_call(L, 0, 0);
+
+  /* The compiled script's one upvalue is _ENV, which a script can assign. */
+  push_reg(L, K_SCRIPT);
+  if (lua_isfunction(L, -1)) {
+    lua_pushglobaltable(L);
+    lua_setupvalue(L, -2, 1);
+  }
+  return 0;
+}
+
+/* Whether a table with a finalizer is alive: it would run the script's code
+ * in a later call. Lua's own string buffers are userdata with one, which no
+ * script can make, so only tables count. */
+static int finalizer_waits(lua_State *L) {
+  for (GCObject *o = G(L)->finobj; o; o = o->next)
+    if (o->tt == LUA_VTABLE) return 1;
+  for (GCObject *o = G(L)->tobefnz; o; o = o->next)
+    if (o->tt == LUA_VTABLE) return 1;
+  return 0;
+}
+
+static char *script_source; /* the source K_SCRIPT was compiled from */
+static size_t script_len;
+static void *last_request, *last_reply;
+
+/* Asked once the host has read a call's reply: 1 when the instance is as it
+ * was before the call, 0 when it must not be used again. */
+ALTERNERA_EXPORT("alternera_reset") int32_t alternera_reset(void) {
+  lua_State *L = alt_L;
+  /* A refused reply is not the allocator's, so this comes before the frees.
+   * A refusal the script caught counts too (`alt_any_refused`). */
+  if (alternera_refused() || alt_any_refused || finalizer_waits(L)) return 0;
+  alternera_mem_free(last_request);
+  alternera_mem_free(last_reply);
+  last_request = last_reply = NULL;
+  lua_settop(L, 0);
+  lua_pushcfunction(L, l_restore);
+  if (lua_pcall(L, 0, 0, 0) != LUA_OK) return 0;
+  /* The next call starts with the room a fresh instance has: only Lua's own
+   * allocations would collect what this one left. */
+  lua_gc(L, LUA_GCCOLLECT);
+  return !alternera_refused() && !alt_any_refused;
+}
+
 /* The pre-initialiser's function: the snapshot is taken after it returns. It holds
  * no clock and no random value: math.random's state is set to a constant
  * here and seeded from WASI's random source in each call (alt_begin). The
@@ -1738,6 +1920,7 @@ ALTERNERA_EXPORT("alternera_preinit") void alternera_preinit(void) {
   lua_pushinteger(L, 0);
   lua_pushinteger(L, 0);
   lua_call(L, 2, 0);
+  note_pristine(L);
   lua_settop(L, 0);
   lua_gc(L, LUA_GCCOLLECT);
   alt_preinitialising = 0;
@@ -1782,7 +1965,19 @@ static alternera_bytes field(lua_State *L, int idx) {
   return out;
 }
 
-ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len) {
+/* Remembers the compiled script at `chunk` for the instance's next call. Its
+ * locals are made anew in each run, and `l_restore` puts its _ENV back. */
+static void keep_script(lua_State *L, int chunk, alternera_bytes source) {
+  free(script_source);
+  script_source = malloc(source.len + 1);
+  if (!script_source) return;
+  if (source.len) memcpy(script_source, source.ptr, source.len);
+  script_len = source.len;
+  lua_pushvalue(L, chunk);
+  lua_setfield(L, LUA_REGISTRYINDEX, K_SCRIPT);
+}
+
+static int64_t run_script(int32_t ptr, int32_t len) {
   lua_State *L = alt_L;
   alt_begin();
 
@@ -1791,8 +1986,14 @@ ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len
     return alt_script_error("bad request frame", "");
 
   lua_settop(L, 0);
-  int loaded = luaL_loadbufferx(L, request.source.ptr ? request.source.ptr : "",
-                                request.source.len, "=script", "t");
+  int same = script_source && script_len == request.source.len &&
+             memcmp(script_source, request.source.ptr, script_len) == 0;
+  int loaded = LUA_OK;
+  if (same)
+    push_reg(L, K_SCRIPT);
+  else
+    loaded = luaL_loadbufferx(L, request.source.ptr ? request.source.ptr : "",
+                              request.source.len, "=script", "t");
   if (loaded != LUA_OK) {
     if (loaded == LUA_ERRMEM) alternera_note_refused();
     int line;
@@ -1803,6 +2004,7 @@ ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len
     return alt_script_error(rest, number);
   }
   int chunk = lua_gettop(L);
+  if (!same) keep_script(L, chunk, request.source);
 
   push_reg(L, K_API);
   lua_getfield(L, -1, "run");
@@ -1819,6 +2021,13 @@ ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len
   int flags = (int)lua_tointeger(L, base + 2);
   return alternera_reply(rstatus, flags, field(L, base + 3), field(L, base + 4),
                          field(L, base + 5), field(L, base + 6));
+}
+
+ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len) {
+  int64_t reply = run_script(ptr, len);
+  last_request = (void *)(uintptr_t)ptr;
+  last_reply = (void *)(uintptr_t)((uint64_t)reply >> 32);
+  return reply;
 }
 
 ALTERNERA_EXPORT("alternera_check") int64_t alternera_check(int32_t ptr, int32_t len) {

@@ -7,9 +7,10 @@ defmodule Alternera.PluginWasmFramework.Runtime do
   `t:host/0`.
 
   `prepare/1` compiles a module once (`PluginWasmFramework.Modules` keeps
-  the result per node). `call/5` runs one export of it in a **fresh store
-  and instance**, never reused, with the call's limits; the instance is
-  gone when it returns. The implementation is configured under `:runtime`:
+  the result per node). `call/5` runs one export of it with the call's
+  limits, in an instance **nothing of another call can be seen in**: a fresh
+  one, or one its guest promised clean after a call with the same `keep_as`
+  (below). The implementation is configured under `:runtime`:
 
       config :alternera_plugin_wasm_framework, runtime: :port   # or :wasmex
 
@@ -78,14 +79,20 @@ defmodule Alternera.PluginWasmFramework.Runtime do
   `grace_ms`: how long past `timeout_ms` the caller can wait for a runtime
   that does not answer before it must have given up (`Runtime.Port`), and
   `claim`: whether the guest's memory past a free floor is claimed against
-  the application's held-bytes budget as it grows (default false).
+  the application's held-bytes budget as it grows (default false), and
+  `keep_as`: a 32-byte label under which the runtime may keep the call's
+  instance for the next call with the same one, when the guest promises
+  that nothing of this call reaches it (`alternera_reset`,
+  `c_src/alternera_guest.h`). `Runtime.Port` does; `Runtime.Wasmex` starts
+  a fresh instance for every call.
   """
   @type limits :: %{
           required(:timeout_ms) => pos_integer(),
           required(:memory_bytes) => pos_integer(),
           optional(:tenant) => term(),
           optional(:grace_ms) => pos_integer(),
-          optional(:claim) => boolean()
+          optional(:claim) => boolean(),
+          optional(:keep_as) => <<_::256>>
         }
 
   @typedoc """
@@ -119,7 +126,8 @@ defmodule Alternera.PluginWasmFramework.Runtime do
 
   @typedoc """
   What a call used: `memory_bytes`, the guest's memory at its end (its
-  peak), and optionally `guest_us`, the wall-clock microseconds the guest
+  peak), `reused`, whether it ran in an instance kept from an earlier call
+  (`keep_as` in its limits), and optionally `guest_us`, the wall-clock microseconds the guest
   itself ran, outside the BEAM's schedulers: not waiting for a slot, nor
   while the calling process served one of its host calls. A runtime that
   does not say is taken to have run the guest for the whole call less its
@@ -127,13 +135,14 @@ defmodule Alternera.PluginWasmFramework.Runtime do
   """
   @type stats :: %{
           required(:memory_bytes) => non_neg_integer(),
+          optional(:reused) => boolean(),
           optional(:guest_us) => non_neg_integer()
         }
 
   @doc "Compiles `wasm` once, for any number of calls."
   @callback prepare(wasm :: binary()) :: {:ok, term()} | {:error, String.t()}
 
-  @doc "Runs `export` of a prepared module on `input` in a fresh instance."
+  @doc "Runs `export` of a prepared module on `input` in an instance no other call can have left anything in."
   @callback call(
               prepared :: term(),
               export :: String.t(),

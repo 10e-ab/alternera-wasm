@@ -26,8 +26,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
        as with wasmex), body pieces with `host.body`, and growth past the
        call's free floor, claimed through `Plugin.Host.claim_held_bytes/2`
        when the limits say `claim: true`;
-    4. hands the port back. The host drops the instance after it answered,
-       so Wasmtime resets its slot while the node already has the result.
+    4. hands the port back. The host resets the instance and keeps it, or
+       drops it, after it answered, so the node already has the result.
 
   The time a slot is held is the guest's running time, reported as
   `guest_us`: the guest's work outside the BEAM, which its reductions
@@ -295,11 +295,13 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
     end
   end
 
-  defp ended({:result, :not_loaded, _memory, _payload, call}, port, os_pid, :first),
+  defp ended({:result, :not_loaded, _reused?, _memory, _payload, call}, port, os_pid, :first),
     do: load(call, port, os_pid)
 
-  defp ended({:result, kind, memory, payload, call}, _port, _os_pid, _attempt),
-    do: {result(kind, payload, call), %{memory_bytes: memory, guest_us: 0}, call}
+  defp ended({:result, kind, reused?, memory, payload, call}, _port, _os_pid, _attempt) do
+    stats = %{memory_bytes: memory, guest_us: 0, reused: reused?}
+    {result(kind, payload, call), stats, call}
+  end
 
   defp ended({:stopped, reason, call}, _port, _os_pid, _attempt) do
     Logger.error("A WebAssembly host process stopped in a call: #{shown(reason)}")
@@ -355,11 +357,20 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
     receive do
       {^port, {:data, frame}} ->
         case Protocol.decode(frame) do
-          {:host_call, op, arg} -> host_call(call, port, os_pid, op, arg)
-          {:body_read, which, offset, len} -> body_read(call, port, os_pid, which, offset, len)
-          {:grow, want} -> grow(call, port, os_pid, want)
-          {:result, kind, memory, payload} -> {:result, kind, memory, payload, call}
-          other -> violation(call, port, os_pid, other)
+          {:host_call, op, arg} ->
+            host_call(call, port, os_pid, op, arg)
+
+          {:body_read, which, offset, len} ->
+            body_read(call, port, os_pid, which, offset, len)
+
+          {:grow, want} ->
+            grow(call, port, os_pid, want)
+
+          {:result, kind, reused?, memory, payload} ->
+            {:result, kind, reused?, memory, payload, call}
+
+          other ->
+            violation(call, port, os_pid, other)
         end
 
       {^port, {:exit_status, status}} ->

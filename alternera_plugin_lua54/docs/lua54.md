@@ -61,7 +61,7 @@ the usual Lua style. **Find in script** marks every match of what you
 type, as in the [Script](plugin-script.md) editor. A new step starts with a script that returns its
 body as it is.
 
-Each run starts from a fresh Lua state in a sandbox of its own: no
+Each run starts from a clean Lua state in a sandbox of its own: no
 `io`, `os`, `require`, `load`, `dofile`, `collectgarbage`, `print`,
 `string.dump`, `debug` or `coroutine`; no network and no file system. A
 global a script sets is gone on the next request.

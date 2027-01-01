@@ -536,4 +536,9 @@ return {
     return settle(env.mode, xpcall(chunk, msgh))
   end,
   failure = failure,
+  -- Lets go of the last call's values.
+  forget = function()
+    shown_by, view_of = {}, {}
+    own_message, own_read, own_side = nil, nil, nil
+  end,
 }

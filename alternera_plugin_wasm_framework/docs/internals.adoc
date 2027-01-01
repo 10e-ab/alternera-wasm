@@ -33,11 +33,13 @@ an absent key keeps the default the code below applies.
 can change without touching what is above it; nothing outside an
 implementation names the binding or its engine. `prepare/1` compiles a
 module; `call/5` runs one export of it with a `t:limits/0` (wall-clock
-`timeout_ms`, `memory_bytes` of guest memory, and `claim`, whether the
-guest's growth is claimed against the held-bytes budget) and a
+`timeout_ms`, `memory_bytes` of guest memory, `claim`, whether the
+guest's growth is claimed against the held-bytes budget, and `keep_as`,
+the label its instance may be kept under, <<wasm-framework-kept>>) and a
 `t:host/0` that serves the guest's host calls, and answers the result,
 what the call used (`memory_bytes`, the guest's memory at its end, which
-is its peak since WebAssembly memory only grows; optionally `guest_us`,
+is its peak since WebAssembly memory only grows; `reused`, whether it ran
+in a kept instance; optionally `guest_us`,
 the microseconds the guest ran, from each slot grant to the next host
 call or the end) and the host's last state. `Language` adds the guest's
 time to the step's work outside the BEAM after each run
@@ -232,34 +234,36 @@ the pooling allocator, sized from the program's arguments (the same for
 every process and the compile process, so a compiled file loads in any
 of them): one memory and at most 4 tables of 1,000,000 elements per
 instance, 9 instances per process (one per nested call: the runner's
-depth limit plus one), memories of at most `max_memory_mib` (the node's
+depth limit plus one) and the kept ones beside them, memories of at most `max_memory_mib` (the node's
 ceiling per call) and 2 MiB of a reset instance's memory kept resident
 (`:keep_resident_bytes`). A thread ticks the epoch every 2 ms, and each
 tick compares the clock with the call's deadline rather than counting
 ticks: a sleeping ticker wakes late (on macOS a 2 ms sleep took about
 3), and a count of ticks ran half as long again as the time it stood
-for. Each call
-gets a fresh instance whose store has the same empty WASI context and
+for. A call
+gets a fresh instance, unless one is kept for it
+(<<wasm-framework-kept>>), whose store has the same empty WASI context and
 limits as wasmex's; after a trap the host asks
 `alternera_allocation_refused` as the worker does, within what is left
 of the call's deadline (at most a second) and not at all past it, so the
 question never outlives the node's backstop. The host writes the result
-frame before it drops the
-instance, so the slot's reset happens while the node already has the
+frame before it resets or drops the
+instance, so that happens while the node already has the
 answer. The process sets no core dumps and, on Linux,
 `PR_SET_PDEATHSIG`, so it dies with the node there; it serves on a
 thread with a 64 MiB stack.
 
-The protocol (`Runtime.Port.Protocol`, version 1) is one tag byte and
+The protocol (`Runtime.Port.Protocol`, version 2) is one tag byte and
 little-endian fields. The node sends `H` hello, `L` load (digest,
 pinned, the compiled file's path), `U` unload, `C` call (digest, flags,
 the time left of the call's deadline after the checkout, the slot and
-any load, memory limit, free bytes, export, input), `R` a host call's
+any load, memory limit, free bytes, export, the 32-byte label when its
+flag is set, input), `R` a host call's
 answer, `B` a body piece, `G` a growth answer and `X` cancel; the host
 answers `h`, `l`, `u` and, inside a call, asks with `c` (a host call),
 `b` (a body read, held to the room in guest memory) and `g` (growth),
 ending with `r`: outcome (ok, trap, timeout, memory limit, not loaded),
-the memory's size, then the reply or the trap's text, `wasm trap:` on
+whether the instance was a kept one, the memory's size, then the reply or the trap's text, `wasm trap:` on
 its first line as wasmex words it. A process keeps at most 64 modules
 besides the pinned (shipped) ones, dropping the least recently used; a
 call on a module it does not have answers "not loaded", and the node
@@ -419,6 +423,50 @@ application's own refusals. wasmex cannot see the guest grow, so with
 floor before the guest starts, gives it back when the call ends, and
 answers a refusal the same way.
 
+[[wasm-framework-kept]]
+==== An instance used again
+
+Starting an instance, compiling the script in it and giving its memory
+back are the same work for every call of a step, so the host program keeps
+instances between calls, when the guest allows it. After a call that
+ended well, its reply already written, the host calls the guest's optional
+export `alternera_reset`. 1 promises that nothing of the call can be seen
+or run by a later one, and the instance is kept; 0, a trap or 50 ms without
+an answer, and it is dropped. So no author marks a script as reusable: the
+guest finds out after each call, and a script that leaves something behind
+costs itself the gain, never the next call its clean start. How each guest
+keeps the promise is in its own section (<<lua54-plugin-reuse>>,
+<<javascript-plugin-reuse>>). A module without the export gets a fresh
+instance for each call, and so does every uploaded one, with the export or
+not: the reset runs after the call gave back its slot and its process, so
+its time is in no limit, and the next call on the process waits for it.
+Meanwhile the process may be another call's, another tenant's even, so the
+host asks the node nothing during a reset: a host call and a body read are
+refused, and so is memory past the call's free floor.
+
+A kept instance still holds the earlier call's bytes in memory no script
+can read, so it is used again only for the same label, `keep_as` in the
+limits: `Language` makes it from the tenant, the pipeline, the step and the
+script's source, and gives none to a call without a tenant. A fault in a
+guest would show a step its own earlier call, not another tenant's.
+
+A process keeps the instances of the 4 labels it used last
+(`:kept_instances`, 0 to 64; 0 gives every call a fresh instance), so that
+a request with several script steps does not replace one with the next. It
+drops one whose call trapped, timed out, was cancelled or was refused
+memory; one that grew past 4 MiB, so a large body's memory goes back at
+once; one that grew past half of what its call might take, or that the next
+call might, because what a call frees is in pieces and a script that fits
+its limit in a fresh instance might not in the rest; one that holds more
+than the next call has free; and any after 10,000 calls. A nested call neither takes from the kept ones nor adds
+to them. They go with the process, or with their module when it is
+unloaded. What they hold is not in the held-bytes budget: it is at most
+4 MiB each, 1 to 1.5 MiB for most, beside the process.
+
+Which process serves a call is the pool's choice, which does not know what
+each one keeps, so a step finds its instance only when it lands on a
+process that served it lately. `Runtime.Wasmex` ignores the label.
+
 [[wasm-framework-interface]]
 === The guest interface
 
@@ -486,7 +534,7 @@ functions. It is not published.
 The package's test guest (`test/guest/test_guest.c`) is no interpreter:
 its source picks one fixed behaviour (return a text, read a body in
 7-byte pieces, make a host call, loop, allocate until refused, trap, set
-a global). `test/guest/build.sh` builds it with wasi-sdk 34.0, given in
+a global, try something in its reset). `test/guest/build.sh` builds it with wasi-sdk 34.0, given in
 `WASI_SDK` and refused at any other version, into
 `test/fixtures/test_guest.wasm` beside its SHA-256; the build is
 byte-identical from one run to the next on one machine, and the test

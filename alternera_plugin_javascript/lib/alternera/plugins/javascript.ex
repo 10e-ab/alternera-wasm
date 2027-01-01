@@ -1,7 +1,7 @@
 defmodule Alternera.Plugins.Javascript do
   @moduledoc """
   The JavaScript step: a script written as the body of a function, run on
-  the request or the response in a fresh WebAssembly instance per call.
+  the request or the response in WebAssembly, where no call sees another's.
   What it returns goes where its To rows say, as Script's returned value
   does.
 

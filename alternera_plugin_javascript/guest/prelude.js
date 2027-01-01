@@ -296,6 +296,10 @@
       return finish(result, env.mode);
     },
     failure: failure,
+    forget() {
+      ownBody = undefined;
+      own = REQUEST;
+    },
     // What alternera_check answers for a source that did not compile.
     problems(error) {
       const line = lineOf(error);

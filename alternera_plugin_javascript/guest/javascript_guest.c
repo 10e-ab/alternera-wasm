@@ -5,9 +5,9 @@
  *
  * The engine, its context and the API prelude (prelude.js) are set up once,
  * in `alternera_preinit`, and the module's memory is snapshotted after it
- * (`wasmtime wizer`), so a call starts from a ready engine. Every call still runs in a
- * fresh instance of that snapshot: nothing one script leaves reaches the
- * next.
+ * (`wasmtime wizer`), so a call starts from a ready engine: in a fresh instance
+ * of that snapshot, or in one `alternera_reset` found unchanged after its
+ * last call. Nothing one call leaves reaches the next.
  *
  * The script's source is the body of a function: the glue compiles
  *
@@ -176,14 +176,18 @@ static JSValue alt_native_body(JSContext *ctx, JSValueConst this_val, int argc,
   return body;
 }
 
-/* native.forget(): the bodies changed (a pipeline call); read them again. */
-static JSValue alt_native_forget(JSContext *ctx, JSValueConst this_val, int argc,
-                                 JSValueConst *argv) {
+static void alt_forget_bodies(void) {
   for (int i = 0; i < 2; i++) {
     alternera_mem_free(alt_raw[i]);
     alt_raw[i] = NULL;
     alt_raw_len[i] = 0;
   }
+}
+
+/* native.forget(): the bodies changed (a pipeline call); read them again. */
+static JSValue alt_native_forget(JSContext *ctx, JSValueConst this_val, int argc,
+                                 JSValueConst *argv) {
+  alt_forget_bodies();
   return JS_UNDEFINED;
 }
 
@@ -229,9 +233,182 @@ static int alt_setup(void) {
   return 0;
 }
 
+static JSValue alt_api_call(const char *name, int argc, JSValueConst *argv) {
+  JSValue fn = JS_GetPropertyStr(alt_ctx, alt_api, name);
+  JSValue result = JS_Call(alt_ctx, fn, JS_UNDEFINED, argc, argv);
+  JS_FreeValue(alt_ctx, fn);
+  return result;
+}
+
+/* ===================================================================== */
+/* Using an instance again                                                */
+/* ===================================================================== */
+
+/* The host may keep an instance for the next call of the same script
+ * (`alternera_reset`, alternera_guest.h). Every object there is before the
+ * snapshot is recorded and compared after each call; an instance in which
+ * one changed is not used again. Nothing is put back but the values of the
+ * script's globals, which each call sets anew. */
+typedef struct {
+  JSObject *object;
+  JSShape *shape;
+  JSObject *proto;
+  uint32_t first; /* of its properties in pristine_values and _names */
+  int properties, deleted;
+  uint32_t elements;
+  int extensible;
+} pristine_object;
+
+static pristine_object *pristine;
+static uint32_t pristine_count;
+static JSProperty *pristine_values;
+static JSShapeProperty *pristine_names;
+static JSValue pristine_error[2]; /* Error.prepareStackTrace and stackTraceLimit */
+
+/* The globals `install` (prelude.js) sets, after the engine's own. */
+static const char *const installed[] = {"req",    "res",   "vars",   "steps",    "input",
+                                        "context", "err",  "outputs", "store",   "tenant",
+                                        "pipeline", "fail", "log",    "console"};
+static int first_installed, global_count;
+
+static JSObject *object_at(struct list_head *el) {
+  JSGCObjectHeader *header = list_entry(el, JSGCObjectHeader, link);
+  return JS_GC_TYPE(header) == JS_GC_OBJ_TYPE_JS_OBJECT ? (JSObject *)header : NULL;
+}
+
+static uint32_t elements_of(const JSObject *p) { return p->fast_array ? p->u.array.count : 0; }
+
+/* The engine makes some builtins on first use, which would look like a
+ * change: they are made here. */
+static int make_builtins(JSContext *ctx) {
+  struct list_head *el;
+  int made;
+  do {
+    made = 0;
+    list_for_each(el, &alt_rt->gc_obj_list) {
+      JSObject *p = object_at(el);
+      for (int i = 0; p && i < p->shape->prop_count; i++) {
+        JSShapeProperty *name = &get_shape_prop(p->shape)[i];
+        if (name->atom == JS_ATOM_NULL || (name->flags & JS_PROP_TMASK) != JS_PROP_AUTOINIT)
+          continue;
+        if (JS_AutoInitProperty(ctx, p, name->atom, &p->prop[i], name)) return -1;
+        made = 1;
+      }
+    }
+  } while (made);
+  return 0;
+}
+
+static int note_pristine(void) {
+  JSContext *ctx = alt_ctx;
+  struct list_head *el;
+  if (make_builtins(ctx)) return -1;
+
+  JSObject *global = JS_VALUE_GET_OBJ(ctx->global_obj);
+  first_installed = global->shape->prop_count;
+  for (size_t i = 0; i < countof(installed); i++)
+    if (JS_SetPropertyStr(ctx, ctx->global_obj, installed[i], JS_UNDEFINED) < 0) return -1;
+  global_count = global->shape->prop_count;
+  JS_RunGC(alt_rt);
+
+  uint32_t properties = 0;
+  list_for_each(el, &alt_rt->gc_obj_list) {
+    JSObject *p = object_at(el);
+    if (!p) continue;
+    pristine_count++;
+    properties += p->shape->prop_count;
+  }
+  pristine = malloc(pristine_count * sizeof(*pristine));
+  pristine_values = malloc(properties * sizeof(*pristine_values));
+  pristine_names = malloc(properties * sizeof(*pristine_names));
+  if (!pristine || !pristine_values || !pristine_names) return -1;
+
+  pristine_object *next = pristine;
+  uint32_t first = 0;
+  list_for_each(el, &alt_rt->gc_obj_list) {
+    JSObject *p = object_at(el);
+    if (!p) continue;
+    JSShape *shape = p->shape;
+    /* Held, so its address is never another shape's. The engine also changes
+     * a shape in place, so its names, flags and prototype are kept too. */
+    js_dup_shape(shape);
+    *next++ = (pristine_object){p,     shape, shape->proto, first, shape->prop_count,
+                                shape->deleted_prop_count, elements_of(p), p->extensible};
+    memcpy(pristine_values + first, p->prop, shape->prop_count * sizeof(*pristine_values));
+    memcpy(pristine_names + first, get_shape_prop(shape),
+           shape->prop_count * sizeof(*pristine_names));
+    first += shape->prop_count;
+  }
+  pristine_error[0] = ctx->error_prepare_stack;
+  pristine_error[1] = ctx->error_stack_trace_limit;
+  return 0;
+}
+
+static int same_value(JSValue a, JSValue b) { return memcmp(&a, &b, sizeof(a)) == 0; }
+
+/* Empties the installed globals; 0 when the script left one of its own or
+ * made one of them an accessor. */
+static int clear_globals(void) {
+  JSObject *global = JS_VALUE_GET_OBJ(alt_ctx->global_obj);
+  for (int i = global_count; i < global->shape->prop_count; i++)
+    if (get_shape_prop(global->shape)[i].atom != JS_ATOM_NULL) return 0;
+  for (int i = first_installed; i < global_count; i++) {
+    if ((get_shape_prop(global->shape)[i].flags & JS_PROP_TMASK) != JS_PROP_NORMAL) return 0;
+    JSValue old = global->prop[i].u.value;
+    global->prop[i].u.value = JS_UNDEFINED;
+    JS_FreeValue(alt_ctx, old);
+  }
+  return 1;
+}
+
+static int as_recorded(const pristine_object *was) {
+  const JSObject *p = was->object;
+  const JSShape *shape = was->shape;
+  return p->shape == shape && p->extensible == was->extensible &&
+         elements_of(p) == was->elements && shape->proto == was->proto &&
+         shape->prop_count == was->properties && shape->deleted_prop_count == was->deleted &&
+         memcmp(pristine_names + was->first, get_shape_prop((JSShape *)shape),
+                was->properties * sizeof(*pristine_names)) == 0 &&
+         memcmp(pristine_values + was->first, p->prop,
+                was->properties * sizeof(*pristine_values)) == 0;
+}
+
+static JSValue script_code = JS_UNDEFINED; /* the last call's script, compiled */
+static char *script_source;
+static size_t script_len;
+static void *last_request, *last_reply;
+
+/* Asked once the host has read a call's reply: 1 when the instance is as it
+ * was before the call, 0 when it must not be used again. */
+ALTERNERA_EXPORT("alternera_reset") int32_t alternera_reset(void) {
+  JSContext *ctx = alt_ctx;
+  /* A refused reply is not the allocator's, so this comes before the frees. */
+  if (!pristine || alternera_refused()) return 0;
+  /* Unfinished promise work would run in a later call. */
+  if (!list_empty(&alt_rt->job_list)) return 0;
+  if (!same_value(ctx->error_prepare_stack, pristine_error[0]) ||
+      !same_value(ctx->error_stack_trace_limit, pristine_error[1]))
+    return 0;
+  if (!clear_globals()) return 0;
+  for (uint32_t i = 0; i < pristine_count; i++)
+    if (!as_recorded(&pristine[i])) return 0;
+
+  alternera_mem_free(last_request);
+  alternera_mem_free(last_reply);
+  last_request = last_reply = NULL;
+  alt_forget_bodies();
+  /* The engine keeps the last error's stack aside. */
+  JS_FreeValue(ctx, ctx->error_back_trace);
+  ctx->error_back_trace = JS_UNDEFINED;
+  JS_FreeValue(ctx, JS_GetException(ctx));
+  JS_FreeValue(ctx, alt_api_call("forget", 0, NULL));
+  /* An allocation refused here would end the next call as out of memory. */
+  return !alternera_refused();
+}
+
 /* The pre-initialiser's function: the snapshot is taken after it returns. */
 ALTERNERA_EXPORT("alternera_preinit") void alternera_preinit(void) {
-  if (alt_setup() != 0) __builtin_trap();
+  if (alt_setup() != 0 || note_pristine() != 0) __builtin_trap();
 }
 
 /* Per call: the stack's top as this call has it, and fresh random state. */
@@ -262,13 +439,6 @@ static char *alt_wrap(alternera_bytes source, size_t *len) {
   wrapped[total] = 0;
   *len = total;
   return wrapped;
-}
-
-static JSValue alt_api_call(const char *name, int argc, JSValueConst *argv) {
-  JSValue fn = JS_GetPropertyStr(alt_ctx, alt_api, name);
-  JSValue result = JS_Call(alt_ctx, fn, JS_UNDEFINED, argc, argv);
-  JS_FreeValue(alt_ctx, fn);
-  return result;
 }
 
 static int64_t alt_script_error(const char *message) {
@@ -319,7 +489,18 @@ static int64_t alt_reply(JSValue descriptor) {
   return reply;
 }
 
-ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len) {
+/* Remembers the compiled script for the instance's next call. */
+static void keep_script(JSValueConst code, alternera_bytes source) {
+  free(script_source);
+  script_source = malloc(source.len + 1);
+  if (!script_source) return;
+  if (source.len) memcpy(script_source, source.ptr, source.len);
+  script_len = source.len;
+  JS_FreeValue(alt_ctx, script_code);
+  script_code = JS_DupValue(alt_ctx, code);
+}
+
+static int64_t run_script(int32_t ptr, int32_t len) {
   if (!alt_ctx && alt_setup() != 0) return alt_script_error("the JavaScript engine did not start");
   alt_begin();
 
@@ -328,13 +509,25 @@ ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len
     return alt_script_error("bad request frame");
   }
 
-  size_t wrapped_len;
-  char *wrapped = alt_wrap(request.source, &wrapped_len);
-  if (!wrapped) return alt_script_error("out of memory");
-
   JSContext *ctx = alt_ctx;
-  JSValue fn = JS_Eval(ctx, wrapped, wrapped_len, "script", JS_EVAL_TYPE_GLOBAL);
-  alternera_mem_free(wrapped);
+  JSValue fn;
+  if (script_source && script_len == request.source.len &&
+      memcmp(script_source, request.source.ptr, script_len) == 0) {
+    /* A new function object from the same code, so nothing a script hangs
+     * on its own function reaches the next call. */
+    fn = JS_EvalFunction(ctx, JS_DupValue(ctx, script_code));
+  } else {
+    size_t wrapped_len;
+    char *wrapped = alt_wrap(request.source, &wrapped_len);
+    if (!wrapped) return alt_script_error("out of memory");
+    fn = JS_Eval(ctx, wrapped, wrapped_len, "script",
+                 JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    alternera_mem_free(wrapped);
+    if (!JS_IsException(fn)) {
+      keep_script(fn, request.source);
+      fn = JS_EvalFunction(ctx, fn);
+    }
+  }
 
   JSValue descriptor;
   if (JS_IsException(fn)) {
@@ -355,6 +548,13 @@ ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len
   }
   int64_t reply = alt_reply(descriptor);
   JS_FreeValue(ctx, descriptor);
+  return reply;
+}
+
+ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len) {
+  int64_t reply = run_script(ptr, len);
+  last_request = (void *)(uintptr_t)ptr;
+  last_reply = (void *)(uintptr_t)((uint64_t)reply >> 32);
   return reply;
 }
 

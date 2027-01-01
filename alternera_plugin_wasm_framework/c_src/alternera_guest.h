@@ -5,7 +5,9 @@
  * A language plugin's module is a WebAssembly core module (a WASI reactor)
  * that runs one script per call. The proxy instantiates the module afresh
  * for every call and discards it after, so nothing a script leaves behind
- * reaches the next call. This header is everything a guest author needs:
+ * reaches the next call; a guest that can promise the same itself exports
+ * `alternera_reset`, and its instance may then be used again. This header
+ * is everything a guest author needs:
  * the two imports, the exports the proxy calls, the frame formats and a
  * few helpers. `docs/internals.adoc` in the framework package describes
  * the host side.
@@ -32,6 +34,16 @@
  *       proxy calls it, and 1 (an allocation was refused during the call)
  *       makes the call end as memory_limit instead of a trap. For a guest
  *       whose language aborts on a refused allocation.
+ *   int32_t alternera_reset(void)               optional: asked after a call
+ *       that did not trap, once its reply is read. 1 promises that nothing
+ *       of that call can be seen or run by a later one (the next call may
+ *       then come to this instance, always for the same tenant, step and
+ *       script), 0 that it cannot be promised, and the instance goes. It
+ *       also frees what the call left, its request and its reply included.
+ *       Without it every call gets a fresh instance, and so does every call
+ *       of an uploaded module: only a language plugin's own is asked. Host
+ *       calls and body reads are refused in it, and memory past the call's
+ *       free floor is not given.
  *   memory, and _initialize (a reactor's, unless the module is
  *   pre-initialised)
  *

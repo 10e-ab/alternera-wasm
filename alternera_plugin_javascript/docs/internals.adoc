@@ -67,6 +67,28 @@ is set: the call's limit varies per step and is not in the request
 frame, so the instance's limit and the allocator's refusal flag are the
 one bound.
 
+[[javascript-plugin-reuse]]
+==== Using an instance again
+
+`alternera_reset` answers whether the instance may serve the step's next
+call (<<wasm-framework-kept>>). QuickJS has too many builtins to put back,
+so the guest compares instead: `note_pristine` records every object there
+is before the snapshot, its properties' names, flags and values, its
+prototype, whether it is extensible and how many elements it has, and the
+reset answers 0 when one differs. It empties the script's own globals
+(`req`, `outputs` and the rest), which each call sets anew, and answers 0
+too for a global the script added, a changed `Error.prepareStackTrace` or
+`Error.stackTraceLimit`, a queued promise job or a refused allocation. So a
+script that sets a global, or adds to a builtin, gets a fresh instance each
+time. The engine makes some builtins on first use, which would look like a
+change; `make_builtins` makes them before the snapshot.
+
+The compiled script stays with the instance, and each call makes a new
+function from it, so a property a script puts on its own function is gone
+in the next. The glue never runs queued jobs, so a finalizer that the
+garbage collector queues during a later call does not run either, and that
+instance is dropped after it.
+
 [[javascript-plugin-api]]
 ==== The script's API
 

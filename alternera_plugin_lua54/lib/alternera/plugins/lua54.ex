@@ -1,7 +1,7 @@
 defmodule Alternera.Plugins.Lua54 do
   @moduledoc """
   The Lua 5.4 step: a Lua 5.4 script with Script's API, run on the request
-  or the response in a fresh WebAssembly instance per call. What it
+  or the response in WebAssembly, where no call sees another's. What it
   returns goes where its To rows say, as Script's returned value does.
 
   Everything a language step does is the framework's
