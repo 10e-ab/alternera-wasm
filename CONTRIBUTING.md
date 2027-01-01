@@ -26,7 +26,8 @@ committed with its SHA-256. Rebuilding one does:
   into the module's symbols, so another platform builds an equivalent
   module with other bytes), and CI rebuilds them there and compares;
 - the JavaScript and Lua 5.4 modules and the framework's C test guest:
-  wasi-sdk 34.0, and Wizer 10.0.0 for JavaScript (each `build.sh` says).
+  wasi-sdk 34.0, and Wasmtime 51.0.2 to snapshot the two languages (each
+  `build.sh` says).
 
 After a `Cargo.lock` change, run `scripts/rust_third_party_notices.py` and
 commit the regenerated `THIRD_PARTY_NOTICES.txt` files; CI runs it with

@@ -6,13 +6,15 @@
 # CI and the image need no WebAssembly toolchain; rerun this after changing
 # the guest, the prelude or the header, and commit the module with them.
 #
-#   WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos WIZER=/path/to/wizer guest/build.sh
+#   WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos WASMTIME=/path/to/wasmtime guest/build.sh
 #
 # Pinned, and any other version is refused, so the same sources give the
 # same module:
 #
 #   wasi-sdk 34.0  https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-34
-#   Wizer 10.0.0   cargo install wizer --version 10.0.0 --features env_logger,structopt
+#   Wasmtime 51.0.2  https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.2
+#                  its `wasmtime wizer` takes the snapshot; the version the
+#                  host program runs the modules with
 #   QuickJS        quickjs-ng 0.18.0, fetched by this script and checked
 #                  against QUICKJS_SHA256 below (QUICKJS_TARBALL names a
 #                  copy already on disk instead)
@@ -25,7 +27,7 @@
 set -euo pipefail
 
 WANT_WASI_SDK="34.0"
-WANT_WIZER="wizer 10.0.0"
+WANT_WASMTIME="51.0.2"
 QUICKJS_VERSION="0.18.0"
 QUICKJS_URL="https://github.com/quickjs-ng/quickjs/archive/refs/tags/v${QUICKJS_VERSION}.tar.gz"
 QUICKJS_SHA256="28bcd89aa3683fd2a946537e5ce3f11cc46b5cbf3383c7561aaef3df5ff9f1dd"
@@ -45,13 +47,13 @@ if [ "$have" != "$WANT_WASI_SDK" ]; then
   exit 1
 fi
 
-if [ -z "${WIZER:-}" ] || [ ! -x "$WIZER" ]; then
-  echo "Set WIZER to the $WANT_WIZER binary" >&2
+if [ -z "${WASMTIME:-}" ] || [ ! -x "$WASMTIME" ]; then
+  echo "Set WASMTIME to the wasmtime $WANT_WASMTIME binary" >&2
   exit 1
 fi
-have="$("$WIZER" --version)"
-if [ "$have" != "$WANT_WIZER" ]; then
-  echo "$WANT_WIZER is required, $WIZER is $have" >&2
+have="$("$WASMTIME" --version | cut -d ' ' -f 2)"
+if [ "$have" != "$WANT_WASMTIME" ]; then
+  echo "wasmtime $WANT_WASMTIME is required, $WASMTIME is $have" >&2
   exit 1
 fi
 
@@ -107,20 +109,16 @@ sources=(
   -Wl,--strip-all -o "$work/raw.wasm"
 
 # Pre-initialise: run alternera_preinit (the engine, the context and the
-# prelude) and write the module with that memory. The imports are stubs
-# here; the init function calls none of them.
-"$WIZER" "$work/raw.wasm" \
-  --allow-wasi \
-  --inherit-stdio false \
-  --init-func alternera_preinit \
-  --preload "alternera=$here/host_stub.wat" \
-  -o "$out"
+# prelude) and write the module with that memory. The guest interface's
+# imports trap here; the init function calls none of them. It does read
+# WASI's clock (the engine seeds a new context from it), and the glue sets
+# that seed to a constant before the snapshot.
+snapshot=("$WASMTIME" wizer -S cli=y -W unknown-imports-trap=y --init-func alternera_preinit)
+"${snapshot[@]}" -o "$out" "$work/raw.wasm"
 
 if [ -n "${KEEP_UNSTRIPPED:-}" ]; then
   "$WASI_SDK/bin/clang" "${cflags[@]}" "${sources[@]}" "${ldflags[@]}" -o "$work/named.wasm"
-  "$WIZER" "$work/named.wasm" --allow-wasi --inherit-stdio false \
-    --init-func alternera_preinit --preload "alternera=$here/host_stub.wat" \
-    -o "$KEEP_UNSTRIPPED"
+  "${snapshot[@]}" -o "$KEEP_UNSTRIPPED" "$work/named.wasm"
 fi
 
 shasum -a 256 "$out" | sed "s|  .*|  javascript.wasm|" > "$out.sha256"

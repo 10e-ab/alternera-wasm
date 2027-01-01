@@ -44,12 +44,11 @@ the prelude was most of a call's start-up: a trivial script took 321 µs
 inside the host without the snapshot, 246 µs of it parsing, and takes
 29 µs with it (Apple silicon).
 
-Wizer 10.0.0, which snapshots the JavaScript module, cannot do this one:
-with its exceptions check lifted it fails in its own Wasmtime 36, which
-does not compile exception handling. `guest/wizer-exceptions.patch` puts
-Wasmtime 51.0.2 under it. The snapshot holds memory and globals only; no
+The snapshot is taken with `wasmtime wizer` of Wasmtime 51.0.2, the version
+the host program runs. The standalone Wizer 10.0.0 refuses the module, and
+its own Wasmtime 36 does not compile exception handling. The snapshot holds memory and globals only; no
 exception is in flight when it is taken, so exception handling adds
-nothing to it. Wizer is given no WASI, so a set-up that reads a clock or a
+nothing to it. The tool is given no WASI, so a set-up that reads a clock or a
 random source fails the build: Lua's `time` is the glue's, 0 while
 pre-initialising, and so is `clock`, since the C library's emulated one
 reads the time as the module starts.

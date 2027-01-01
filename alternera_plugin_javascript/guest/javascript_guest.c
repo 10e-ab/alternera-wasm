@@ -5,7 +5,7 @@
  *
  * The engine, its context and the API prelude (prelude.js) are set up once,
  * in `alternera_preinit`, and the module's memory is snapshotted after it
- * (Wizer), so a call starts from a ready engine. Every call still runs in a
+ * (`wasmtime wizer`), so a call starts from a ready engine. Every call still runs in a
  * fresh instance of that snapshot: nothing one script leaves reaches the
  * next.
  *
@@ -229,7 +229,7 @@ static int alt_setup(void) {
   return 0;
 }
 
-/* Wizer's init function: the snapshot is taken after it returns. */
+/* The pre-initialiser's function: the snapshot is taken after it returns. */
 ALTERNERA_EXPORT("alternera_preinit") void alternera_preinit(void) {
   if (alt_setup() != 0) __builtin_trap();
 }

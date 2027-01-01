@@ -25,7 +25,7 @@ fails while it does not succeed.
 `priv/javascript.wasm` is QuickJS (the quickjs-ng sources, 0.18.0) and
 the glue `guest/javascript_guest.c` on `alternera_guest.h`, built by
 `guest/build.sh` with wasi-sdk 34.0 as a WASI reactor and pre-initialised
-with Wizer 10.0.0. The script refuses other versions of either and
+with `wasmtime wizer` of Wasmtime 51.0.2. The script refuses other versions of either and
 checks the QuickJS tarball's SHA-256. The built file is committed with
 `priv/javascript.wasm.sha256`; a build of the proxy, CI and the image use
 it as it is. Two builds on the same machine give the same bytes.
@@ -45,9 +45,11 @@ build's time.
 Pre-initialisation runs `alternera_preinit`: the runtime with its
 allocator routed through `alternera_mem_alloc` (so a refused allocation
 is `memory_limit` whatever the script does with the error), the context,
-and the prelude. Wizer links the module's two `alternera` imports to
-`guest/host_stub.wat`, functions that trap, which the init function never
-calls; the snapshot still imports the real ones. Wizer drops the
+and the prelude. The module's two `alternera` imports are
+functions that trap there (`-W unknown-imports-trap=y`), which the init
+function never calls; the snapshot still imports the real ones. The tool
+gives it WASI (`-S cli=y`), since QuickJS reads the clock when it creates a
+context, and drops the
 reactor's `_initialize` export from the snapshot, so the runtime does not
 call it (`Runtime.Wasmex`), and `alternera_preinit` with it.
 

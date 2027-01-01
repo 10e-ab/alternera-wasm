@@ -6,7 +6,7 @@
  * Every call runs in a fresh instance, so nothing one script leaves reaches
  * the next. The state, its libraries and the API prelude (prelude.lua) are
  * set up once, in `alternera_preinit`, and the module's memory is
- * snapshotted after it (Wizer), so a call starts from a ready state; only
+ * snapshotted after it (`wasmtime wizer`), so a call starts from a ready state; only
  * math.random's seed is set again per call (`alt_begin`). A save's check
  * compiles the source in a bare state, with no library and no prelude.
  *
@@ -1725,7 +1725,7 @@ static __attribute__((noinline)) void clear_stack(void) {
   for (volatile char *p = (volatile char *)16; p < here - 64; p++) *p = 0;
 }
 
-/* Wizer's init function: the snapshot is taken after it returns. It holds
+/* The pre-initialiser's function: the snapshot is taken after it returns. It holds
  * no clock and no random value: math.random's state is set to a constant
  * here and seeded from WASI's random source in each call (alt_begin). The
  * full collection drops what compiling the prelude left behind, and makes
