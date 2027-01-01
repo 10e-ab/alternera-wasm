@@ -34,7 +34,8 @@ defmodule AlterneraPluginJavascript.MixProject do
 
   defp deps do
     [
-      sdk(:alternera_plugin_sdk, "~> 0.10.2"),
+      # 0.10.7: `inline:`.
+      sdk(:alternera_plugin_sdk, "~> 0.10.7"),
       sdk(:alternera_plugin_editor, "~> 0.10.0"),
       # The WebAssembly runtime, the step and its editor this plugin runs.
       sibling(:alternera_plugin_wasm_framework),

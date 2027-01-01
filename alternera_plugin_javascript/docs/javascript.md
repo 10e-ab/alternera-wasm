@@ -123,7 +123,7 @@ step's Policy), failing with `timeout`; an endless loop ends there.
 | `store.delete(store, key)` | Whether a key was deleted |
 | `store.list(store, opts)` | `{ entries, more }`: `entries` a list of `{ key, value, age }`, `more` true when more matched than `opts.limit` took (100 by default, at most 1000); `opts.prefix` |
 | `tenant.var("NAME")`, `tenant.secret("NAME")` | As in [Script](plugin-script.md#what-a-script-reads): a plain variable's value, a secret's reference |
-| `pipeline.call("name", inputs)` | Runs another pipeline of the tenant and returns its result; `req`, `res` and `vars` are then what it left, its body included |
+| `pipeline.call("name", inputs)` | Runs another pipeline of the tenant and returns its result; `req`, `res` and `vars` are then what it left, its body included. Write the word `pipeline` out in the script: one that builds the name as it runs cannot call |
 | `fail(type, message, status)` | Ends the script and fails the step with that error, as a [Fail](plugin-fail.md) step does. `type` is 1 to 64 of `a-z 0-9 _ -`, `status` a whole number from 100 to 599 or left out; anything else fails the step with `script_error` |
 | `log(...)`, `console.log/info/warn/error(...)` | Writes a line of at most 1 KiB to the proxy's log, at most 50 a run |
 

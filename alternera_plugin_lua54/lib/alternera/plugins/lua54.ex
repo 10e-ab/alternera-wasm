@@ -19,6 +19,7 @@ defmodule Alternera.Plugins.Lua54 do
     directional: true,
     stoppable: true,
     run_in_task: true,
+    inline: true,
     body_handles: true,
     name: "Lua 5.4",
     description:
@@ -82,6 +83,10 @@ defmodule Alternera.Plugins.Lua54 do
 
   @impl true
   def call(inputs, opts, context), do: Language.call(language(), inputs, opts, context)
+
+  @doc "Whether a step keeps the promise of `inline:` (`Language.inline?/1`)."
+  @spec inline?(map()) :: boolean()
+  def inline?(opts), do: Language.inline?(opts)
 
   @impl true
   def editor, do: Editor

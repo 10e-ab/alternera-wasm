@@ -18,6 +18,7 @@ defmodule Alternera.PluginWasmFramework.Modules do
   the same moment compile once: the second waits for the first's entry.
   """
 
+  alias Alternera.PluginWasmFramework.Modules.Loads
   alias Alternera.PluginWasmFramework.Runtime
 
   require Logger
@@ -33,10 +34,31 @@ defmodule Alternera.PluginWasmFramework.Modules do
   def load(path, runtime \\ Runtime.impl()) do
     # A step calls this on every run: after the first load the path finds
     # its entry without reading or hashing the file again.
-    case :persistent_term.get({__MODULE__, :path, runtime, path}, nil) do
+    case loaded(path, runtime) do
       nil -> read(path, runtime)
-      entry -> if usable?(entry), do: {:ok, entry}, else: read(path, runtime)
+      entry -> {:ok, entry}
     end
+  end
+
+  @doc """
+  `load/2` that waits at most `wait_ms` for a module not yet compiled, or
+  whose compiled file is gone: `:not_ready` after that, while the compile
+  goes on for the calls that follow. A compile takes its own time, up to
+  two minutes, and the step asking has less. Steps that miss together share
+  one compile, and a failed one is not repeated at once (`Modules.Loads`).
+  """
+  @spec load_within(Path.t(), non_neg_integer(), module()) ::
+          {:ok, t()} | {:error, String.t()} | :not_ready
+  def load_within(path, wait_ms, runtime \\ Runtime.impl()) do
+    case loaded(path, runtime) do
+      nil -> Loads.load(path, runtime, wait_ms)
+      entry -> {:ok, entry}
+    end
+  end
+
+  defp loaded(path, runtime) do
+    entry = :persistent_term.get({__MODULE__, :path, runtime, path}, nil)
+    if entry != nil and usable?(entry), do: entry
   end
 
   @doc """

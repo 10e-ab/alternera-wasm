@@ -28,7 +28,10 @@ defmodule Alternera.PluginWasmFramework.Language do
   build machine's.
 
   The plugin declares `directional: true, stoppable: true, run_in_task:
-  true, body_handles: true` and no `streams:`. It also implements
+  true, body_handles: true` and no `streams:`. One whose module ships with
+  it also declares `inline: true` and hands `inline?/1` to `inline?/1`
+  here, so its step runs in the process that runs the phase, without a
+  task, unless its script names `pipeline`. It also implements
   `Plugin.Provisional.Editing`: `initial_settings(side)` from
   `initial_settings/2` here, so a step just added starts from the
   language's starter, and `configuration_toggle?/0` true, since the
@@ -203,6 +206,7 @@ defmodule Alternera.PluginWasmFramework.Language do
   alias Alternera.Plugin.Signature
   alias Alternera.Plugin.Targets
   alias Alternera.Plugin.Variables
+  alias Alternera.PluginWasmFramework.Apart
   alias Alternera.PluginWasmFramework.Frame
   alias Alternera.PluginWasmFramework.HostCalls
   alias Alternera.PluginWasmFramework.LogText
@@ -275,6 +279,8 @@ defmodule Alternera.PluginWasmFramework.Language do
   @deadline_margin_ms 200
   @claim_reply_from 65_536
   @default_time_ms 10_000
+  # Where a run counts the time its host calls took, in the process.
+  @host_us {__MODULE__, :host_us}
   @check_time_ms 2_000
 
   ## Starting
@@ -975,6 +981,26 @@ defmodule Alternera.PluginWasmFramework.Language do
   ## A call
 
   @doc """
+  Whether a step with these prepared settings keeps the promise of
+  `inline: true` (`Alternera.Plugin`, "Steps that run inline"), for a
+  plugin's own `inline?/1`.
+
+  A call ends within the step's time on the port runtime: the guest is
+  stopped at its deadline, a host that does not answer is given up on
+  within the margin, and each wait on the way takes its time from the
+  step's. It leaves no link, monitor or message behind. A script that
+  names `pipeline` may run another pipeline, whose steps promised nothing,
+  so it does not; nor does one that lists a store, which may read a
+  thousand values of any size, as the Store step's `list` does not; nor does any on the wasmex runtime, where a missed
+  deadline is noticed a second late.
+  """
+  @spec inline?(map()) :: boolean()
+  def inline?(%{source: source}) when is_binary(source),
+    do: Runtime.impl() == Runtime.Port and not names_pipeline?(source) and not lists?(source)
+
+  def inline?(_opts), do: true
+
+  @doc """
   Runs the step once (`c:Alternera.Plugin.call/3`). `context` may carry
   `:runtime_limits` (`%{timeout_ms:, memory_bytes:}`) to replace the
   call's limits, for a test.
@@ -983,8 +1009,11 @@ defmodule Alternera.PluginWasmFramework.Language do
   def call(_lang, _inputs, %{source: nil}, _context), do: {:skip, :no_script}
 
   def call(%__MODULE__{} = lang, inputs, opts, context) do
+    # Every wait on the way to the guest comes out of the step's time.
+    started = System.monotonic_time(:millisecond)
+
     case own_body(inputs, opts, context) do
-      {:ok, body} -> run(lang, inputs, opts, context, body)
+      {:ok, body} -> run(lang, inputs, opts, context, body, started)
       {:error, failure} -> failure
     end
   end
@@ -1022,24 +1051,22 @@ defmodule Alternera.PluginWasmFramework.Language do
 
   defp own_body(_inputs, _opts, _context), do: {:ok, nil}
 
-  defp run(lang, inputs, opts, context, body) do
+  defp run(lang, inputs, opts, context, body, called_at) do
     view = Inputs.view(inputs)
     target = opts.target
     whole_body? = target == own_location(opts.direction)
     mode = if string_target?(target), do: :string, else: :value
     body_bytes = if body, do: Body.size(Body.wrap(body)), else: 0
 
-    # A wait for an uploaded module compiled on a miss comes out of the
-    # step's time left, so compile and run together answer in time.
-    waited_from = System.monotonic_time(:millisecond)
-
-    with {:ok, module, uses} <- module(lang, opts, context),
-         context = less_time(context, System.monotonic_time(:millisecond) - waited_from),
-         limits = limits(opts, context, body_bytes),
+    with {:ok, module, uses} <- module(lang, opts, less_time(context, called_at)),
          {:ok, frame} <- frame(opts, context, view, body, mode) do
       case Host.claim_held_bytes(IO.iodata_length(frame) + body_bytes, 1) do
         {:ok, claim} ->
           try do
+            # After the waits for the body, a module compiled on a miss and
+            # room in the budget: the guest gets what they left.
+            context = less_time(context, called_at)
+            limits = limits(opts, context, body_bytes)
             started = System.monotonic_time(:microsecond)
             host = host(opts, context, body, limits, mode, uses)
             # An enclosing language step's host time so far (this step runs
@@ -1047,17 +1074,20 @@ defmodule Alternera.PluginWasmFramework.Language do
             # back after this run.
             outer_host_us = take_host_us()
 
-            {result, stats, state} =
+            {{result, stats, state}, host_us} =
               try do
-                module.runtime.call(module.prepared, "alternera_run", frame, limits, host)
+                {module.runtime.call(module.prepared, "alternera_run", frame, limits, host),
+                 take_host_us()}
               after
                 # By the run's first state: a runtime that raised lost its last.
                 HostCalls.close(host.state)
+                # Nothing of it stays in the process when the runtime raised.
+                take_host_us()
+                put_host_us(outer_host_us)
               end
 
             elapsed = System.monotonic_time(:microsecond) - started
-            note_guest_time(stats, elapsed, take_host_us())
-            put_host_us(outer_host_us)
+            note_guest_time(stats, elapsed, host_us)
 
             result
             |> settle(lang, opts, context, state, %{
@@ -1114,10 +1144,25 @@ defmodule Alternera.PluginWasmFramework.Language do
     end
   end
 
-  defp module(lang, _opts, _context) do
-    case load(lang) do
-      {:ok, module} -> {:ok, module, nil}
-      {:error, message} -> {:error, "the language module is not available (#{message})"}
+  # Compiled when its package started (`Modules.load/2`), so this waits only
+  # when that failed or the compiled file is gone.
+  defp module(lang, _opts, context) do
+    wait = compile_wait(context)
+
+    case Modules.load_within(lang.module_path, wait) do
+      {:ok, module} ->
+        {:ok, module, nil}
+
+      :not_ready ->
+        warn(lang, context, "could not run: its language module was not compiled in time")
+
+        {:failure,
+         {:error, :module_not_ready,
+          "the #{lang.name} module was still being compiled after #{wait} ms; " <>
+            "the next request runs it once it is ready"}}
+
+      {:error, message} ->
+        {:error, "the language module is not available (#{message})"}
     end
   end
 
@@ -1165,10 +1210,13 @@ defmodule Alternera.PluginWasmFramework.Language do
     end
   end
 
-  defp less_time(%{time_left_ms: ms} = context, spent) when is_integer(ms) and spent > 0,
-    do: %{context | time_left_ms: max(ms - spent, 1)}
+  # The context with the time left now, of what was left at `called_at`.
+  defp less_time(%{time_left_ms: ms} = context, called_at) when is_integer(ms) do
+    spent = System.monotonic_time(:millisecond) - called_at
+    %{context | time_left_ms: max(ms - spent, 1)}
+  end
 
-  defp less_time(context, _spent), do: context
+  defp less_time(context, _called_at), do: context
 
   defp side(:request), do: :request
   defp side(:response), do: :response
@@ -1186,6 +1234,9 @@ defmodule Alternera.PluginWasmFramework.Language do
     Map.merge(
       %{
         timeout_ms: timeout,
+        # What is left of the margin for a runtime that does not answer,
+        # with room to end the step in.
+        grace_ms: max(div((time_left - timeout) * 3, 4), 1),
         memory_bytes: MemoryLimit.bytes(opts.memory, body_bytes),
         tenant: Map.get(context, :tenant_id),
         # A step of a called pipeline: its caller is half way through and
@@ -1210,7 +1261,7 @@ defmodule Alternera.PluginWasmFramework.Language do
       HostCalls.new(
         access: store_access(context),
         tenant_vars: Map.get(context, :tenant_vars),
-        calls: Calls.start(context),
+        calls: if(calls_pipeline?(opts), do: Calls.start(context)),
         after_call: &after_call(&1, opts, context, mode),
         bodies: %{request: nil, response: nil} |> Map.put(own, body),
         own: own,
@@ -1232,7 +1283,17 @@ defmodule Alternera.PluginWasmFramework.Language do
     }
   end
 
-  @host_us {__MODULE__, :host_us}
+  # A script is handed pipeline calls only when its source names
+  # `pipeline`, so one that builds the name as it runs cannot reach them:
+  # `inline?/1` promised by the source. A module the user uploaded has no
+  # source to ask, and makes no promise.
+  defp calls_pipeline?(%{step_module: step_module}) when step_module != nil, do: true
+  defp calls_pipeline?(%{source: source}), do: names_pipeline?(source)
+
+  defp names_pipeline?(source), do: String.contains?(source, "pipeline")
+
+  # `store.list`, however the script reaches it.
+  defp lists?(source), do: String.contains?(source, "store") and source =~ ~r/\blist\b/
 
   defp host_timed(fun) do
     started = System.monotonic_time(:microsecond)
@@ -1370,7 +1431,9 @@ defmodule Alternera.PluginWasmFramework.Language do
     case Host.claim_held_bytes(byte_size(reply), nil) do
       {:ok, claim} ->
         try do
-          decode_settle(reply, lang, opts, context, state, run)
+          if byte_size(reply) >= Apart.from_bytes(),
+            do: settle_apart(reply, lang, opts, context, state, run),
+            else: decode_settle(reply, lang, opts, context, state, run)
         after
           Host.release_held_bytes(claim)
         end
@@ -1407,6 +1470,17 @@ defmodule Alternera.PluginWasmFramework.Language do
 
   defp settle(:memory_limit, lang, opts, context, _state, run),
     do: memory_failure(lang, opts, context, run)
+
+  defp settle_apart(reply, lang, opts, context, state, run) do
+    until = state.deadline + run.limits.grace_ms
+    settle = fn -> decode_settle(reply, lang, opts, context, state, run) end
+
+    case Apart.run("A language step's reply", until, settle) do
+      {:ok, result} -> result
+      :timeout -> settle(:timeout, lang, opts, context, state, run)
+      :crashed -> {:error, :script_error, "the script's answer could not be read"}
+    end
+  end
 
   defp decode_settle(reply, lang, opts, context, state, run) do
     case Frame.decode_reply(reply) do

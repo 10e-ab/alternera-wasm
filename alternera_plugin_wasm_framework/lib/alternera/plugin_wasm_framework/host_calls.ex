@@ -73,6 +73,7 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
   alias Alternera.Plugin.Provisional.Reads
   alias Alternera.Plugin.Provisional.SecretReads
   alias Alternera.Plugin.Provisional.Store
+  alias Alternera.PluginWasmFramework.Apart
   alias Alternera.PluginWasmFramework.Frame
   alias Alternera.PluginWasmFramework.LogText
   alias Alternera.PluginWasmFramework.Uses
@@ -133,15 +134,32 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
   end
 
   defp decoded(op, arg, state) do
-    case Jason.decode(arg) do
+    case apart(byte_size(arg), state, fn -> Jason.decode(arg) end) do
       {:ok, args} when is_list(args) ->
         case translate(op, args, state.uses) do
           {:ok, args} -> op |> serve(args, state) |> answer(state)
           {:error, type, message} -> {{:error, type, message}, state}
         end
 
+      :timeout ->
+        {{:error, "timeout", "#{op}: the step's time ran out reading the argument"}, state}
+
       _other ->
         {{:error, "invalid_argument", "#{op}: the argument is not a JSON array"}, state}
+    end
+  end
+
+  # A large argument or answer is decoded or encoded in a task that ends with
+  # the step's time (`Apart`), a small one here.
+  defp apart(bytes, state, fun) do
+    if bytes < Apart.from_bytes() do
+      fun.()
+    else
+      case Apart.run("A language step's host call", state.deadline, fun) do
+        {:ok, result} -> result
+        :timeout -> :timeout
+        :crashed -> :crashed
+      end
     end
   end
 
@@ -167,9 +185,18 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
   defp translate(op, args, uses), do: Uses.translate(op, args, uses)
 
   defp answer({:ok, values, state}, _state) do
-    case Jason.encode_to_iodata(values) do
-      {:ok, json} -> {{:ok, json}, state}
-      {:error, error} -> {{:error, "invalid_result", Exception.message(error)}, state}
+    case encode(values, state) do
+      {:ok, json} ->
+        {{:ok, json}, state}
+
+      {:error, error} ->
+        {{:error, "invalid_result", Exception.message(error)}, state}
+
+      :timeout ->
+        {{:error, "timeout", "the step's time ran out writing the answer"}, state}
+
+      :crashed ->
+        {{:error, "invalid_result", "the answer could not be written"}, state}
     end
   end
 
@@ -178,6 +205,15 @@ defmodule Alternera.PluginWasmFramework.HostCalls do
 
   # A check of an argument that failed before anything was read.
   defp answer({:error, type, message}, state), do: answer({:error, type, message, state}, state)
+
+  # A large answer as one binary, which comes back from its task uncopied.
+  defp encode(values, state) do
+    bytes = :erlang.external_size(values)
+
+    if bytes < Apart.from_bytes(),
+      do: Jason.encode_to_iodata(values),
+      else: apart(bytes, state, fn -> Jason.encode(values) end)
+  end
 
   @doc """
   Serves `body_read` (`Runtime.host/0`'s `body`): a range of a held body,

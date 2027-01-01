@@ -15,7 +15,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
     1. checks a process out of the pool for the call's tenant (the caller
        becomes its port's owner; `Pool` shares its processes between
        tenants), or, for a call made while a holder up the caller's chain is
-       parked in a host call, borrows that holder's port
+       parked in a `pipeline.call`, borrows that holder's port
        (`Pool.held_port/0`): a nested call runs in a second instance in the
        same process. The port is lent only for the host call's length,
        and taken back only once every borrow deeper ended (`Pool.lend/3`,
@@ -37,11 +37,16 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   from its compiled file and called again, once. The host interrupts a
   guest at its deadline itself (an epoch ticker on a thread of its own) and
   answers a time-out; past the deadline the caller cancels a host call it
-  cannot resume, and kills the OS process when no result came
-  `@backstop_ms` after the deadline (or after its last answer, when a host
-  call ran past the deadline). A host function that raises or exits kills
-  the process too, since its guest waits for an answer that will not come,
-  and the error goes on.
+  cannot resume, and kills the OS process when no result came within the
+  call's grace (`grace_ms` in its limits, 150 ms) after the deadline, or
+  `@answered_grace_ms` after its last answer, when a host call ran past
+  the deadline. A host function that raises or exits kills the process
+  too, since its guest waits for an answer that will not come, and the
+  error goes on.
+
+  The caller may be a client's connection, which nothing may take down or
+  hold up: the port is monitored, not linked, and a process is killed from
+  a process of its own, its port closed at once.
   """
 
   @behaviour Alternera.PluginWasmFramework.Runtime
@@ -59,8 +64,13 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   alias Alternera.PluginWasmFramework.Slots
 
   # How long past the deadline a missing result is waited for before the
-  # OS process is killed: the host interrupts within 2 ms of the deadline.
-  @backstop_ms 250
+  # OS process is killed, unless the limits say (`grace_ms`): the host
+  # interrupts within 2 ms of the deadline.
+  @grace_ms 150
+  # The same after an answer sent past the deadline, which is a cancel.
+  @answered_grace_ms 50
+  # The host call that runs other guests: the port is lent to them meanwhile.
+  @nesting_op "pipeline.call"
   @default_free_mib 8
   @mib 1_048_576
 
@@ -102,7 +112,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   `Modules` and `UploadedModules` compile it again.
   """
   @spec available?(t()) :: boolean()
-  def available?(%__MODULE__{path: path}), do: File.regular?(path)
+  def available?(%__MODULE__{path: path}), do: File.regular?(path, [:raw])
 
   @impl Runtime
   def discard(%__MODULE__{path: path}) do
@@ -159,8 +169,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
       # in its OS process (`Pool.lend/3`).
       lender: self(),
       depth: 1,
-      # When the node last answered the host, for the backstop.
-      answered: nil
+      # When the host's result is given up on, moved by an answer the node
+      # sends it past the deadline.
+      give_up: now() + limits.timeout_ms + Map.get(limits, :grace_ms, @grace_ms)
     }
 
     case Pool.held_port() do
@@ -173,10 +184,12 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
     case Pool.checkout(call.deadline, call.tenant) do
       {:ok, lease} ->
         Pool.hold(lease.port)
+        monitor = Port.monitor(lease.port)
 
         try do
           result = with_slot(call, lease.port, lease.os_pid)
           Pool.unhold(lease.port)
+          forget(lease.port, monitor)
           Pool.checkin(lease)
           result
         catch
@@ -184,8 +197,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
           # port is closed, never handed back for another call.
           kind, reason ->
             stack = __STACKTRACE__
-            Pool.unhold(lease.port)
             close(lease.port)
+            Pool.unhold(lease.port)
+            forget(lease.port, monitor)
             :erlang.raise(kind, reason, stack)
         end
 
@@ -198,19 +212,24 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
     end
   end
 
-  # A call while a holder up this process's chain is parked in a host
+  # A call while a holder up this process's chain is parked in a pipeline
   # call: on its port, taken for this call (`Pool.held_port/0`), which is
   # silent until the parked driver answers. The driver it was connected
   # to gets it back, then the depth below is lendable again.
   defp nested(call, port) do
     with {:connected, owner} <- Port.info(port, :connected),
          {:os_pid, os_pid} <- Port.info(port, :os_pid) do
+      # A borrower stays linked, as nothing else watches it: one killed in
+      # mid-call closes the port. It is never a connection: a step that may
+      # call a pipeline does not run inline (`Language.inline?/1`).
       borrowed? = owner != self()
       if borrowed?, do: Port.connect(port, self())
+      monitor = Port.monitor(port)
 
       try do
         with_slot(call, port, os_pid)
       after
+        forget(port, monitor)
         if borrowed?, do: connect_back(port, owner)
         Pool.give_back(call.lender, port, call.depth)
       end
@@ -256,25 +275,31 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
     limits = %{call.limits | timeout_ms: left}
     frame = Protocol.call(call.module.raw, call.export, call.input, limits, free)
 
-    if Protocol.send_frame(port, frame) do
-      case serve(call, port, os_pid) do
-        {:result, :not_loaded, _memory, _payload, call} when attempt == :first ->
-          load(call, port, os_pid)
+    case Protocol.send_frame(port, frame, call.give_up) do
+      :ok ->
+        call |> serve(port, os_pid) |> ended(port, os_pid, attempt)
 
-        {:result, kind, memory, payload, call} ->
-          {result(kind, payload, call), %{memory_bytes: memory, guest_us: 0}, call}
+      :closed ->
+        {elem(stopped(call), 0), no_stats(), call}
 
-        {:stopped, reason, call} ->
-          Logger.error("A WebAssembly host process stopped in a call: #{shown(reason)}")
-          {{:error, {:trap, "the runtime stopped unexpectedly"}}, no_stats(), call}
-
-        {:timeout, call} ->
-          {:timeout, no_stats(), call}
-      end
-    else
-      {elem(stopped(call), 0), no_stats(), call}
+      :timeout ->
+        {:timeout, call} = backstop(call, port, os_pid)
+        {:timeout, no_stats(), call}
     end
   end
+
+  defp ended({:result, :not_loaded, _memory, _payload, call}, port, os_pid, :first),
+    do: load(call, port, os_pid)
+
+  defp ended({:result, kind, memory, payload, call}, _port, _os_pid, _attempt),
+    do: {result(kind, payload, call), %{memory_bytes: memory, guest_us: 0}, call}
+
+  defp ended({:stopped, reason, call}, _port, _os_pid, _attempt) do
+    Logger.error("A WebAssembly host process stopped in a call: #{shown(reason)}")
+    {{:error, {:trap, "the runtime stopped unexpectedly"}}, no_stats(), call}
+  end
+
+  defp ended({:timeout, call}, _port, _os_pid, _attempt), do: {:timeout, no_stats(), call}
 
   defp load(call, port, os_pid) do
     module = call.module
@@ -326,9 +351,12 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
 
       {^port, {:exit_status, status}} ->
         {:stopped, "exit status #{status}", call}
+
+      # Closed without a status: a write reached a host already gone.
+      {:DOWN, _monitor, :port, ^port, _reason} ->
+        {:stopped, "its port closed", call}
     after
-      max(max(call.deadline, call.answered || call.deadline) + @backstop_ms - now(), 0) ->
-        backstop(call, port, os_pid)
+      max(call.give_up - now(), 0) -> backstop(call, port, os_pid)
     end
   end
 
@@ -338,11 +366,16 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
     call = stopped_running(call)
     Slots.release(call.slot)
     call = %{call | slot: nil}
-    Pool.lend(call.lender, port, call.depth)
-    {reply, state} = guarded(call, os_pid, fn -> host_reply(call.host, op, arg) end)
+    # Only a pipeline call runs guests that belong in this process. What else
+    # runs under this process (`$callers`) is a run of its own, an Async
+    # step's: lent the port during a store read, it would keep this guest
+    # waiting for as long as its own takes.
+    lent? = op == @nesting_op
+    if lent?, do: Pool.lend(call.lender, port, call.depth)
+    {reply, state} = guarded(call, port, os_pid, fn -> host_reply(call.host, op, arg) end)
     call = %{call | host: %{call.host | state: state}}
 
-    case Pool.reclaim(call.lender, port, call.depth, call.deadline) do
+    case if(lent?, do: take_back(call, port), else: :ok) do
       :ok ->
         case Slots.resume(self(), call.tenant, call.deadline) do
           {:ok, slot} ->
@@ -371,28 +404,38 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
           "A WebAssembly call's process was still borrowed at its deadline; killing it"
         )
 
-        # Closed at once, by this process though a borrower is connected:
-        # a port merely killed may still be open when the call hands it
-        # back, and the pool would lend a dying process to its next call.
-        Compiler.kill(os_pid)
-        close(port)
+        kill(port, os_pid)
         {:timeout, call}
     end
   end
 
-  # Sends the host what it waits for and serves on; the backstop then
-  # counts from this answer when it came past the deadline.
+  defp take_back(call, port) do
+    with :ok <- Pool.reclaim(call.lender, port, call.depth, call.deadline) do
+      # A borrower that gave the port back linked it (`connect_back/2`).
+      Process.unlink(port)
+      :ok
+    end
+  end
+
+  # Sends the host what it waits for and serves on; an answer that came
+  # past the deadline leaves the host a moment to unwind the guest.
   defp answer(call, port, os_pid, frame, during) do
-    if Protocol.send_frame(port, frame),
-      do: serve(%{call | answered: now()}, port, os_pid),
-      else: {:stopped, "the port closed during #{during}", call}
+    give_up = max(call.give_up, now() + @answered_grace_ms)
+    give_up = if now() < call.deadline, do: call.give_up, else: give_up
+    call = %{call | give_up: give_up}
+
+    case Protocol.send_frame(port, frame, give_up) do
+      :ok -> serve(call, port, os_pid)
+      :closed -> {:stopped, "the port closed during #{during}", call}
+      :timeout -> backstop(call, port, os_pid)
+    end
   end
 
   # A host function that raises or exits leaves the guest waiting for an
   # answer that will not come: the process is killed, so it is neither
   # checked in nor lent in mid-call, what the call holds goes back, and
   # the error goes on.
-  defp guarded(call, os_pid, fun) do
+  defp guarded(call, port, os_pid, fun) do
     fun.()
   catch
     kind, reason ->
@@ -403,7 +446,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
           Exception.format_banner(kind, reason, stack)
       )
 
-      Compiler.kill(os_pid)
+      kill(port, os_pid)
       if call.slot, do: Slots.release(call.slot)
       release_claims(call)
       :erlang.raise(kind, reason, stack)
@@ -425,7 +468,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
 
   defp body_read(call, port, os_pid, which, offset, len) do
     {bytes, state} =
-      guarded(call, os_pid, fn -> call.host.body.(which, offset, len, call.host.state) end)
+      guarded(call, port, os_pid, fn -> call.host.body.(which, offset, len, call.host.state) end)
 
     call = %{call | host: %{call.host | state: state}}
     answer(call, port, os_pid, Protocol.body(bytes), "a body read")
@@ -438,7 +481,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
       if not Map.get(call.limits, :claim, false) or want <= call.claimed do
         {true, call}
       else
-        case guarded(call, os_pid, fn -> Host.claim_held_bytes(want - call.claimed, 1) end) do
+        case guarded(call, port, os_pid, fn -> Host.claim_held_bytes(want - call.claimed, 1) end) do
           {:ok, claim} ->
             {true, %{call | claims: [claim | call.claims], claimed: want}}
 
@@ -462,20 +505,32 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   # interrupt does not reach, or the host is. The process goes.
   defp backstop(call, port, os_pid) do
     Logger.error(
-      "A WebAssembly host process did not answer #{@backstop_ms} ms past its deadline; killing it"
+      "A WebAssembly host process did not answer #{now() - call.deadline} ms past its deadline; " <>
+        "killing it"
     )
 
     kill(port, os_pid)
     {:timeout, call}
   end
 
-  # Kills the OS process and waits for its port to close, dropping what it
-  # sent before it went, so nothing reaches this process's mailbox later.
-  # A port already closed means its process is gone: its pid is not
-  # signalled, since it may be another process's by now.
+  # Kills the OS process from a process of its own (the kill is a command
+  # to wait for, and this call is past its time) and closes its port at
+  # once, though a borrower is connected: a port merely killed may still be
+  # open when the call hands it back, and the pool would lend a dying
+  # process to its next call. A port already closed means its process is
+  # gone: its pid is not signalled, since it may be another process's by
+  # now.
   defp kill(port, os_pid) do
-    if Port.info(port) != nil, do: Compiler.kill(os_pid)
-    drain(port)
+    if Port.info(port) != nil, do: spawn(fn -> Compiler.kill(os_pid) end)
+    close(port)
+  end
+
+  # Ends the call's monitor. What a closed port sent before it went is
+  # dropped, so nothing of it stays in this process's mailbox.
+  defp forget(port, monitor) do
+    Port.demonitor(monitor, [:flush])
+    if Port.info(port) == nil, do: drain(port)
+    :ok
   end
 
   defp close(port) do
@@ -486,10 +541,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
 
   defp drain(port) do
     receive do
-      {^port, {:exit_status, _status}} -> :ok
-      {^port, _other} -> drain(port)
+      {^port, _message} -> drain(port)
     after
-      1_000 -> close(port)
+      0 -> :ok
     end
   end
 

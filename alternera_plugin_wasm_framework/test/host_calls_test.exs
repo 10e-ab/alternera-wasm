@@ -50,6 +50,17 @@ defmodule Alternera.PluginWasmFramework.HostCallsTest do
     assert ClaimingHost.held() == 0
   end
 
+  test "a large argument is given up on when the step's time is spent", %{state: state} do
+    ClaimingHost.set_budget(1_024 * 1_048_576)
+    state = %{state | deadline: System.monotonic_time(:millisecond) - 1}
+    arg = json_string(3_000_000)
+
+    assert {{:error, "timeout", _message}, _state} = HostCalls.call("log", arg, state)
+    assert ClaimingHost.held() == 0
+    # A small one needs no time of its own.
+    assert {{:ok, _answer}, _state} = HostCalls.call("log", ~s(["x"]), state)
+  end
+
   test "a large argument the budget has no room for fails the call", %{state: state} do
     ClaimingHost.set_budget(1_000)
 

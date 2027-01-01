@@ -10,8 +10,13 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   reads and writes the port itself, so a call costs one pipe round trip
   and no relay through this server. `checkin/1` hands the port back. A
   caller that waits past its deadline withdraws; a port granted as it gave
-  up is checked straight back in. The port is linked to its owner, so an
-  owner killed in mid-call (a step's task the runner stopped) closes the
+  up is checked straight back in.
+
+  The caller is not linked to the port it holds: writing to a host that
+  just died ends the port with `:epipe`, an exit signal that would take
+  the caller with it, and the caller may be a client's connection (a step
+  that runs inline). The pool watches the holder instead: when one dies
+  in mid-call (a step's task the runner stopped), the pool closes its
   port, the OS process reads end of file and exits, and the pool starts
   another.
 
@@ -26,7 +31,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   (three quarters of `port_max`, at least one; a call that names no
   tenant counts under `nil`). A tenant's call over that waits for one of
   its own to end, even with processes idle. A nested call
-  made while its caller's holder is parked in a host call runs on that
+  made while its caller's holder is parked in a `pipeline.call` runs on that
   holder's port (`held_port/0`), so one request holds one process
   whatever its depth.
 
@@ -121,7 +126,13 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
     GenServer.cast(__MODULE__, {:checkout, ref, self(), tenant})
 
     receive do
-      {^ref, reply} -> reply
+      {^ref, {:ok, lease}} ->
+        # `Port.connect/2` linked it; the pool watches this process instead.
+        Process.unlink(lease.port)
+        {:ok, lease}
+
+      {^ref, reply} ->
+        reply
     after
       max(deadline - now(), 0) ->
         # Answered after any grant already sent, so the flush finds it.
@@ -146,9 +157,10 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
       Port.connect(port, pool)
       Process.unlink(port)
     rescue
-      # The port closed in the call (killed, or the host died): the pool
-      # hears of it from its monitor.
-      ArgumentError -> :ok
+      # The port closed in the call (killed, or the host died), and the pool
+      # hears of it from its monitor; or that pool is gone, and the next one
+      # does not know the port.
+      ArgumentError -> catch_close(port)
     end
 
     GenServer.cast(pool, {:checkin, port})
@@ -159,10 +171,14 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   def hold(port) do
     :ets.insert(@table, {{self(), port}, 1, :busy})
     :ok
+  rescue
+    # No table while the pool restarts: nothing is lent from a port without
+    # a row, and its call goes on.
+    ArgumentError -> :ok
   end
 
   @doc """
-  Says that the driver at `depth` of `holder`'s port is parked in a host
+  Says that the driver at `depth` of `holder`'s port is parked in a pipeline
   call: a call up the chain may borrow the port for the next depth.
   """
   @spec lend(pid(), port(), pos_integer()) :: :ok
@@ -215,6 +231,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   def unhold(port) do
     :ets.delete(@table, {self(), port})
     :ok
+  rescue
+    # No table while the pool restarts, so no row either.
+    ArgumentError -> :ok
   end
 
   @doc """
@@ -284,6 +303,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
     Process.flag(:trap_exit, true)
     :ets.new(@table, [:named_table, :public, :ordered_set, read_concurrency: true])
     Process.send_after(self(), :tick, @tick_ms)
+    watch_held()
 
     {:ok,
      %{
@@ -324,7 +344,17 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   def handle_cast({:checkin, port}, state) do
     case Map.fetch(state.ports, port) do
       {:ok, entry} ->
-        entry = %{entry | holder: nil, tenant: nil, calls: entry.calls + 1, idle_since: now()}
+        unwatch(entry)
+
+        entry = %{
+          entry
+          | holder: nil,
+            watcher: nil,
+            tenant: nil,
+            calls: entry.calls + 1,
+            idle_since: now()
+        }
+
         state = put_in(state.ports[port], entry)
 
         if entry.calls >= setting(:port_max_calls, 100_000),
@@ -376,6 +406,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
       os_pid: os_pid,
       monitor: monitor,
       holder: nil,
+      watcher: nil,
       tenant: nil,
       calls: 0,
       idle_since: now()
@@ -437,8 +468,10 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
       })
     end
 
+    with {:ok, entry} <- Map.fetch(state.ports, port), do: unwatch(entry)
+
     # The rows of a holder that went without `unhold/1` (a step's task
-    # the runner killed mid-call closes its port with it).
+    # the runner killed mid-call; its port was closed for it).
     :ets.match_delete(@table, {{:_, port}, :_, :_})
 
     state = %{
@@ -454,7 +487,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
   def handle_info({:DOWN, watcher, :process, _pid, _reason}, state) do
     case Enum.find(state.watchers, fn {_ref, w} -> w == watcher end) do
       {ref, _watcher} -> {:noreply, forget_waiter(state, ref)}
-      nil -> {:noreply, state}
+      nil -> {:noreply, close_held(state, watcher)}
     end
   end
 
@@ -505,6 +538,51 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
     {:noreply, state}
   end
 
+  # The ports an earlier pool had handed out when it crashed: their calls go
+  # on, and close them as they end (`checkin/1`). Nothing links a port to its
+  # holder, so one whose holder dies first is closed from here.
+  defp watch_held do
+    name = {:name, String.to_charlist(Binary.path())}
+    for port <- Port.list(), Port.info(port, :name) == name, do: spawn(fn -> watch(port) end)
+  end
+
+  defp watch(port) do
+    monitor = Port.monitor(port)
+
+    with {:connected, holder} <- Port.info(port, :connected) do
+      watcher = Process.monitor(holder)
+
+      receive do
+        {:DOWN, ^monitor, :port, _port, _reason} ->
+          :ok
+
+        {:DOWN, ^watcher, :process, _pid, _reason} ->
+          # A nested call may have taken it meanwhile, or given it back.
+          Port.demonitor(monitor, [:flush])
+
+          if Port.info(port, :connected) == {:connected, holder},
+            do: catch_close(port),
+            else: watch(port)
+      end
+    end
+  end
+
+  # A holder that died in mid-call: its port is closed, which ends the OS
+  # process, and the port's monitor does the rest.
+  defp close_held(state, watcher) do
+    case Enum.find(state.ports, fn {_port, entry} -> entry.watcher == watcher end) do
+      {port, _entry} ->
+        catch_close(port)
+        state
+
+      nil ->
+        state
+    end
+  end
+
+  defp unwatch(%{watcher: nil}), do: true
+  defp unwatch(%{watcher: watcher}), do: Process.demonitor(watcher, [:flush])
+
   ## Waiting and granting
 
   defp serve_waiting(%{idle: []} = state), do: state
@@ -515,14 +593,14 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
         state
 
       {ref, pid, tenant} = waiter ->
+        # The waiter's monitor stays, now as the holder's.
         {watcher, watchers} = Map.pop(state.watchers, ref)
-        if watcher, do: Process.demonitor(watcher, [:flush])
         waiting = :queue.filter(&(&1 != waiter), state.waiting)
         state = %{state | waiting: waiting, watchers: watchers, idle: idle}
 
         case grant(port, pid) do
           :ok ->
-            entry = %{state.ports[port] | holder: pid, tenant: tenant}
+            entry = %{state.ports[port] | holder: pid, watcher: watcher, tenant: tenant}
             send(pid, {ref, {:ok, %{port: port, os_pid: entry.os_pid, pool: self()}}})
             serve_waiting(put_in(state.ports[port], entry))
 
@@ -532,7 +610,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Pool do
             serve_waiting(%{
               state
               | waiting: :queue.in_r(waiter, state.waiting),
-                watchers: Map.put(state.watchers, ref, Process.monitor(pid))
+                watchers: Map.put(state.watchers, ref, watcher)
             })
         end
     end

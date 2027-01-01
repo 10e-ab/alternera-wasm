@@ -30,6 +30,10 @@ defmodule Alternera.PluginWasmFramework.Application do
       # works on them, and the tasks its compiles run in.
       Alternera.PluginWasmFramework.UploadedModules.Tables,
       {Task.Supervisor, name: Alternera.PluginWasmFramework.CompileTasks},
+      # The language modules steps wait for (`Modules.load_within/3`).
+      Alternera.PluginWasmFramework.Modules.Loads,
+      # The large values a step works on apart (`Apart`).
+      {Task.Supervisor, name: Alternera.PluginWasmFramework.ReplyTasks},
       Alternera.PluginWasmFramework.UploadedModules,
       Pool
     ]
