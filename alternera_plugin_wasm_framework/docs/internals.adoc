@@ -265,15 +265,22 @@ besides the pinned (shipped) ones, dropping the least recently used; a
 call on a module it does not have answers "not loaded", and the node
 loads it and calls once more.
 
-`Runtime.Port.Pool` owns the processes. `checkout/2` makes the caller
-the port's owner (`Port.connect/2`), so a call reads and writes the pipe
-itself, with no relay. The owner is not linked to the port: a write to a
-host that just died ends the port with `:epipe`, an exit signal that would
-take the owner along, which may be a client's connection
-(<<wasm-framework-inline>>). The call monitors the port, and the pool
-monitors the holder from its checkout to its checkin: one killed in
-mid-call has its port closed by the pool, and the process reads end of file
-and exits. The pool starts `port_min` processes (default the slot limit;
+`Runtime.Port.Pool` owns the processes. `checkout/2` is granted a port by
+the pool's server and makes the caller its owner (`Port.connect/2`), so a
+call reads and writes the pipe itself, with no relay. The caller connects,
+not the server: a port answers a connect once it is scheduled, and the
+server, which every call on the node asks twice, would wait for each. The
+owner is not linked to the port: a write to a host that just died ends the
+port with `:epipe`, an exit signal that would take the owner along, which
+may be a client's connection (<<wasm-framework-inline>>). The call monitors
+the port, and the server monitors the caller from its checkout to its
+checkin: it closes the port of one that died in between, in mid-call or
+before it had taken the port over, and the process reads end of file and
+exits. A caller whose connect fails, because the process died while
+idle, asks again and goes before its tenant's other calls. The server
+keeps a count of the processes each tenant holds and a queue per waiting
+tenant, so a grant looks at one call per waiting tenant, however many
+processes there are and calls wait. The pool starts `port_min` processes (default the slot limit;
 the proxy's `config/test.exs` sets 1, and `port_max` to four times the
 schedulers, since its suite runs in several VMs at once) when warmed (the application warms it when the runtime is `Runtime.Port`
 at boot), grows on demand to `port_max` (four times `port_min`), closes
@@ -285,6 +292,19 @@ protocol must match, and loads the shipped modules before it serves; a
 shipped module whose compiled file is gone is left out (logged) rather
 than failing the start, since every start would fail and five in a row
 take the runtime down for every module.
+
+A compiled file may go at any time: a cleaner of the temporary directory
+removes it. Only a process that has yet to load the module needs it, so a
+call does not look for it (under load a look at the disk took about a
+tenth of the node's CPU time for a small call). A load that fails with the file gone, in a
+call or as a process starts, notes the path (`Pool.note_gone/1`), and
+`Runtime.Port.available?/1`, which `Modules` and `UploadedModules` ask on
+every call, is false from then on. The call that found out answers
+`{:error, :module_gone}` with its guest not started, and
+`Modules.call/7`, which language steps run through, gets the module
+compiled again and runs the call once more in the time it has left; a file
+gone once more by then is a script error. The check of a save gets its
+whole time again after the compile, since no request waits for it.
 A module shipped later (`Pool.preload/1`, a language loaded on its first
 use) is only noted: processes started from then on load it as they
 start, and one already running loads it, pinned, on the first call that
@@ -310,7 +330,8 @@ the waiting calls a new process could serve. So one tenant's parked or
 slow calls cannot hold every process while another tenant's time out. A call made while a holder up the caller's chain
 (`$callers`) is parked in a `pipeline.call` runs on that holder's port
 (`Pool.held_port/0`), in a second instance of the same process, so one
-request holds one process whatever its depth. The pool's table keeps a
+request holds one process whatever its depth. The pool's table, open to
+writers in parallel since every call writes its row, keeps a
 row per holder and port, `{{pid, port}, depth, state}`: `depth` counts
 the calls stacked in the process (the holder's own is 1, each borrow one
 more), `state` is `:busy` while the call at that depth drives the port

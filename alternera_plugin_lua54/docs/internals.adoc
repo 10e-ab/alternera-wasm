@@ -9,7 +9,8 @@ editor is `PluginWasmFramework.StepEditor` behind `Lua54.Editor`, and a
 step just added gets the language's starter through
 `initial_settings/1`. `language/0` builds the `%Language{}` on each call
 (`module_path/0` is the installation's
-`Application.app_dir(:alternera_plugin_lua54, "priv/lua54.wasm")`), with
+`Application.app_dir(:alternera_plugin_lua54, "priv/lua54.wasm")`,
+kept from its first call on), with
 `body_factor: 12`, and `Lua54.Application` loads the module when the
 package starts.
 What is the plugin's own is the module, its API and the editor's

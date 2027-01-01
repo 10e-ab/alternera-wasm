@@ -66,6 +66,12 @@ defmodule Alternera.Plugins.Lua54ContractTest do
     }
   )
 
+  test "the module's path is the installation's, the same on every call" do
+    path = Application.app_dir(:alternera_plugin_lua54, "priv/lua54.wasm")
+    assert Lua54.module_path() == path
+    assert Lua54.module_path() == path
+  end
+
   test "the committed module is the one its checksum names" do
     path = Lua54.module_path()
     [sum | _] = path |> Kernel.<>(".sha256") |> File.read!() |> String.split()

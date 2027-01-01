@@ -7,6 +7,7 @@ defmodule Alternera.PluginWasmFramework.RuntimeResolveTest do
   import ExUnit.CaptureLog
 
   alias Alternera.PluginWasmFramework.Runtime
+  alias Alternera.PluginWasmFramework.Runtime.Port.Pool
 
   @app :alternera_plugin_wasm_framework
   @missing "/nonexistent/alternera_wasm_host"
@@ -17,6 +18,11 @@ defmodule Alternera.PluginWasmFramework.RuntimeResolveTest do
 
     variables =
       Map.new(~w(ALTERNERA_WASM_RUNTIME ALTERNERA_WASM_HOST_PATH), &{&1, System.get_env(&1)})
+
+    # A test before this one may have warmed the pool: a process it starts
+    # while the host's path names another program fails, and the pool then
+    # waits longer and longer before it tries again, into the tests after.
+    empty_pool()
 
     Application.delete_env(@app, :runtime)
     Enum.each(variables, fn {name, _value} -> System.delete_env(name) end)
@@ -30,6 +36,17 @@ defmodule Alternera.PluginWasmFramework.RuntimeResolveTest do
         {name, value} -> System.put_env(name, value)
       end)
     end)
+  end
+
+  # Drained, so not warm, and with no start on its way.
+  defp empty_pool(tries \\ 500) do
+    Pool.drain()
+
+    cond do
+      match?(%{ports: 0, starting: 0}, Pool.stats()) -> :ok
+      tries == 0 -> flunk("the pool never emptied: #{inspect(Pool.stats())}")
+      true -> Process.sleep(10) && empty_pool(tries - 1)
+    end
   end
 
   test "the configuration's runtime is kept and logged" do
@@ -108,7 +125,7 @@ defmodule Alternera.PluginWasmFramework.RuntimeResolveTest do
     System.put_env("ALTERNERA_WASM_HOST_PATH", System.find_executable("true"))
 
     for _try <- 1..200 do
-      assert {:error, reason} = Runtime.Port.Pool.probe()
+      assert {:error, reason} = Pool.probe()
       assert reason =~ "cannot serve"
     end
   end

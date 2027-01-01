@@ -11,7 +11,8 @@ defmodule Alternera.PluginWasmFramework.Modules do
   entry is replaced only when its runtime no longer holds what it
   prepared (`usable?/1`: `Runtime.Port`'s compiled file, removed from
   under the node by a cleaner of the temporary directory): the next
-  `load/2` or `prepare/2` compiles it again, and preloads it again.
+  `load/2` or `prepare/2` compiles it again, and preloads it again. The
+  call that found out does so itself and runs (`call/7`).
   `load/2` also remembers the entry by path, so a step's call does not
   read and hash the file each time; a file replaced in place is picked up
   when the node restarts. Two processes that miss at
@@ -72,6 +73,55 @@ defmodule Alternera.PluginWasmFramework.Modules do
     if function_exported?(runtime, :available?, 1),
       do: runtime.available?(prepared),
       else: true
+  end
+
+  @doc """
+  Runs `export` of `entry`'s module (`c:Runtime.call/5`). When the runtime
+  no longer holds what it prepared, asks `again` for the module, which
+  compiles it, and runs that, once: the guest had not started. One gone
+  again by then is a trap. A `{:failure, term}` from `again` is the
+  answer, as it is.
+
+  What the first try and `again` took comes out of the call's time, unless
+  `full_time: true` gives the second run all of it: a save's check, which
+  is short and which no request waits for, would else have none left after
+  a slow compile.
+  """
+  @spec call(
+          t(),
+          (-> {:ok, t()} | {:error, String.t()} | {:failure, term()}),
+          String.t(),
+          iodata(),
+          Runtime.limits(),
+          Runtime.host(),
+          full_time: boolean()
+        ) :: {Runtime.result() | {:failure, term()}, Runtime.stats(), term()}
+  def call(entry, again, export, input, limits, host, opts \\ []) do
+    started = System.monotonic_time(:millisecond)
+
+    with {{:error, :module_gone}, stats, state} <-
+           entry.runtime.call(entry.prepared, export, input, limits, host) do
+      case again.() do
+        {:ok, entry} ->
+          spent =
+            if opts[:full_time], do: 0, else: System.monotonic_time(:millisecond) - started
+
+          limits = %{limits | timeout_ms: max(limits.timeout_ms - spent, 1)}
+
+          with {{:error, :module_gone}, stats, state} <-
+                 entry.runtime.call(entry.prepared, export, input, limits, host) do
+            Logger.error("Language module #{entry.digest} was gone again once compiled")
+            {{:error, {:trap, "the module's compiled file was removed twice"}}, stats, state}
+          end
+
+        {:failure, _failure} = failure ->
+          {failure, stats, state}
+
+        {:error, message} ->
+          Logger.error("Language module #{entry.digest} could not be compiled again: #{message}")
+          {{:error, {:trap, "the module is not available (#{message})"}}, stats, state}
+      end
+    end
   end
 
   defp read(path, runtime) do

@@ -66,6 +66,12 @@ defmodule Alternera.Plugins.JavascriptContractTest do
     }
   )
 
+  test "the module's path is the installation's, the same on every call" do
+    path = Application.app_dir(:alternera_plugin_javascript, "priv/javascript.wasm")
+    assert Javascript.module_path() == path
+    assert Javascript.module_path() == path
+  end
+
   test "the committed module is the one its checksum names" do
     path = Javascript.module_path()
     [sum | _] = path |> Kernel.<>(".sha256") |> File.read!() |> String.split()

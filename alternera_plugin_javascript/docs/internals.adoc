@@ -13,7 +13,7 @@ plugin's own is the module, its API and the editor's colouring.
 it in a module attribute: `module_path/0` is
 `Application.app_dir(:alternera_plugin_javascript, "priv/javascript.wasm")`,
 the installation's path, which an attribute would fix at the build
-machine's. `Javascript.Application` loads the module when the package
+machine's, kept from its first call on. `Javascript.Application` loads the module when the package
 starts (`Modules.load/2`, about 0.5 s on a laptop), so the first step
 does not compile it. A module that does not load is logged, the
 application starts regardless, and each step tries the load again and
