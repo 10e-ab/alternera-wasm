@@ -34,6 +34,9 @@ defmodule Alternera.Plugins.Lua54.Editor do
         Return a string for a body, a header or a query parameter
         (<code>json.encode(value)</code>
         for JSON, which also sets a JSON content type), with an optional second value for the content type. A variable takes any value JSON can hold.
+        <code>json.encode</code>
+        leaves out nulls and empty objects and arrays when its options, <code>omit_nulls</code>
+        and <code>omit_empty</code>, say so.
       </p>
       <p :if={@direction == "response"}>
         It reads <code>res</code>
@@ -48,9 +51,8 @@ defmodule Alternera.Plugins.Lua54.Editor do
         in a catch, <code>outputs.name = value</code>
         for the To rows, <code>json</code>, <code>obj</code>, <code>arr</code>, <code>map</code>, <code>merge</code>, <code>blank</code>, <code>omit_blank</code>, <code>store.get/put/update/delete/list</code>, <code>tenant.var</code>, <code>tenant.secret</code>, <code>pipeline.call(name, inputs)</code>, <code>fail(type, message, status)</code>, <code>now</code>, <code>uuid</code>, <code>time.add</code>,
         <code>random</code>
-        and <code>log(…)</code>. Not yet here: <code>xml</code>, <code>os</code>,
-        <code>random.seed</code>
-        and the options of <code>json.encode</code>.
+        and <code>log(…)</code>. Not yet here: <code>xml</code>, <code>os</code>
+        and <code>random.seed</code>.
       </p>
     </div>
     """
