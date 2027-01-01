@@ -23,6 +23,11 @@
  *   error LINE MESSAGE a script error on LINE
  *   invalid MESSAGE    an unusable result
  *   loop               runs forever
+ *   spin               runs forever without touching its memory
+ *   copy               copies 4 MiB forever, in the runtime's native code
+ *   growloop           grows by 8 MiB, then runs forever in the new memory
+ *   take               grows by 48 MiB and reads the request body into it
+ *                      in one piece
  *   grow               allocates 1 MiB at a time until refused, then
  *                      returns "survived", as a script that catches it
  *   trap               traps
@@ -116,6 +121,36 @@ static int64_t host(alternera_bytes rest, int catch_error) {
   }
 }
 
+/* Almost all its time is spent outside compiled code. */
+__attribute__((target("bulk-memory"))) static void copy(void) {
+  size_t half = 4 * 1024 * 1024;
+  size_t page = __builtin_wasm_memory_grow(0, 2 * half / 65536);
+  if (page == (size_t)-1) return;
+  char *at = (char *)(page * 65536);
+  volatile unsigned long copies = 0;
+  for (;;) {
+    copies++; /* as an interpreter reads its memory between two copies */
+    __asm__ volatile(
+        "local.get %0\nlocal.get %1\nlocal.get %2\nmemory.copy 0, 0"
+        : : "r"(at), "r"(at + half), "r"(half) : "memory");
+  }
+}
+
+static void grow_and_loop(void) {
+  size_t page = __builtin_wasm_memory_grow(0, 128);
+  if (page == (size_t)-1) return;
+  volatile char *at = (char *)(page * 65536);
+  for (size_t i = 0;; i = (i + 4096) % (8 * 1024 * 1024)) at[i]++;
+}
+
+static int64_t take(void) {
+  const int32_t room = 48 * 1024 * 1024;
+  size_t page = __builtin_wasm_memory_grow(0, room / 65536);
+  if (page != (size_t)-1)
+    alternera_body_read(ALTERNERA_REQUEST_BODY, 0, (char *)(page * 65536), room);
+  return returned(alternera_str("taken"), 0, alternera_none);
+}
+
 static int64_t grow(void) {
   /* Held on purpose: a script that keeps what it allocated. */
   void *held = NULL;
@@ -176,6 +211,12 @@ ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len
     volatile unsigned long spins = 0;
     for (;;) spins++;
   }
+  if (starts(source, "spin", &rest)) {
+    for (;;) __asm__ volatile("");
+  }
+  if (starts(source, "copy", &rest)) copy();
+  if (starts(source, "growloop", &rest)) grow_and_loop();
+  if (starts(source, "take", &rest)) return take();
   if (starts(source, "grow", &rest)) return grow();
   if (starts(source, "trap", &rest)) __builtin_trap();
   if (starts(source, "global", &rest)) {

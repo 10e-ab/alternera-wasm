@@ -34,6 +34,8 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod clock;
+
 use wasmtime::{
     Caller, Config, Engine, Extern, InstanceAllocationStrategy, InstancePre, Linker, Module,
     OptLevel, PoolingAllocationConfig, ResourceLimiter, Store, Trap, UpdateDeadline, Val,
@@ -41,14 +43,10 @@ use wasmtime::{
 use wasmtime_wasi::p1::WasiP1Ctx;
 use wasmtime_wasi::WasiCtxBuilder;
 
-const PROTOCOL: u16 = 2;
+const PROTOCOL: u16 = 3;
 const WASMTIME: &str = "51.0.2";
 const ABI: i32 = 0;
 
-/// How often the epoch ticks. A guest is interrupted at most this long
-/// after its deadline; the ticker is a thread of its own, so a guest on
-/// the serving thread cannot starve it.
-const TICK_MS: u64 = 2;
 /// Growth past a call's free floor is asked for in steps of this size.
 const GROW_STEP: u64 = 4 * 1024 * 1024;
 /// Table elements a store may hold, as `Runtime.Wasmex`'s store limits.
@@ -92,6 +90,11 @@ const TAKES_INPUT: u8 = 1;
 /// the next call with the same one (`KEPT`).
 const LABELLED: u8 = 2;
 
+// Flags of an `L` frame.
+const PINNED: u8 = 1;
+/// The file was compiled without time checks (`clock`).
+const UNCHECKED: u8 = 2;
+
 /// The engine's settings. Everything that shapes compiled code is the same
 /// in `serve` and `compile`, so a compiled file loads in every port.
 struct Options {
@@ -100,6 +103,8 @@ struct Options {
     keep_resident: usize,
     /// Instances kept between calls (`KEPT`), beside `instances`.
     keep: u32,
+    /// `compile` only: whether the module is given time checks (`clock`).
+    time_checks: bool,
 }
 
 impl Options {
@@ -109,6 +114,7 @@ impl Options {
             instances: 9,
             keep_resident: 2 * 1024 * 1024,
             keep: 4,
+            time_checks: true,
         };
         let mut i = 0;
         while i < args.len() {
@@ -118,6 +124,7 @@ impl Options {
                 ("--instances", Some(v)) => o.instances = v.max(1) as u32,
                 ("--keep-resident", Some(v)) => o.keep_resident = v as usize,
                 ("--keep", Some(v)) => o.keep = v.min(64) as u32,
+                ("--time-checks", Some(v)) => o.time_checks = v != 0,
                 (other, _) => fail(&format!("unknown or malformed option {other}")),
             }
             i += 2;
@@ -126,7 +133,7 @@ impl Options {
     }
 }
 
-fn engine(o: &Options) -> wasmtime::Result<Engine> {
+fn engine(o: &Options, checked: bool) -> wasmtime::Result<Engine> {
     let mut pool = PoolingAllocationConfig::default();
     let instances = o.instances + o.keep;
     pool.total_core_instances(instances)
@@ -143,7 +150,9 @@ fn engine(o: &Options) -> wasmtime::Result<Engine> {
     let mut config = Config::new();
     config
         .cranelift_opt_level(OptLevel::Speed)
-        .epoch_interruption(true)
+        .epoch_interruption(checked)
+        // Faults come as signals, which reach `clock`'s handler too.
+        .macos_use_mach_ports(false)
         .wasm_exceptions(true)
         .wasm_memory64(false)
         .memory_init_cow(true)
@@ -255,6 +264,12 @@ impl<'a> Cursor<'a> {
 /// files or standard streams) and the call's limits.
 struct Ctx {
     wasi: WasiP1Ctx,
+    /// The module has time checks; if not, `clock` closes its memory.
+    checked: bool,
+    /// `clock` guards this store's memory.
+    guarded: bool,
+    /// The guest's time ran out while it was guarded.
+    overran: bool,
     limit: u64,
     /// Memory the call may take without asking; past it each step is
     /// asked for with a `g` frame (`u64::MAX`: never ask).
@@ -297,6 +312,9 @@ impl ResourceLimiter for Ctx {
                 }
             }
         }
+        if self.guarded {
+            clock::growing(desired as usize);
+        }
         Ok(true)
     }
 
@@ -315,35 +333,45 @@ struct Shared {
     linker: Linker<Ctx>,
 }
 
-static SHARED: OnceLock<Shared> = OnceLock::new();
+static OPTIONS: OnceLock<Options> = OnceLock::new();
+/// One engine for modules without time checks and one for those with them:
+/// the checks are a setting of the engine.
+static SHARED: [OnceLock<Shared>; 2] = [const { OnceLock::new() }; 2];
 
-fn shared() -> &'static Shared {
-    SHARED.get().expect("the engine")
+fn shared(checked: bool) -> &'static Shared {
+    SHARED[checked as usize].get().expect("the engine")
 }
 
-fn setup(o: &Options) -> wasmtime::Result<()> {
-    let engine = engine(o)?;
-    let mut linker: Linker<Ctx> = Linker::new(&engine);
-    wasmtime_wasi::p1::add_to_linker_sync(&mut linker, |ctx: &mut Ctx| &mut ctx.wasi)?;
-    linker.func_wrap("alternera", "host_call", host_call)?;
-    linker.func_wrap("alternera", "body_read", body_read)?;
-
-    let ticker = engine.clone();
-    thread::Builder::new()
-        .name("epoch".into())
-        .spawn(move || loop {
-            thread::sleep(Duration::from_millis(TICK_MS));
-            ticker.increment_epoch();
-        })
-        .expect("the epoch thread");
-
-    let _ = SHARED.set(Shared { engine, linker });
-    Ok(())
+fn setup(o: Options) {
+    let _ = OPTIONS.set(o);
+    clock::start(|| {
+        if let Some(shared) = SHARED[true as usize].get() {
+            shared.engine.increment_epoch();
+        }
+    });
 }
 
-fn new_store(limit: u64, free: u64, timeout_ms: u64) -> Store<Ctx> {
+/// Makes the engine when its first module comes: a process that runs no
+/// uploaded module reserves no memory for one. Only the serving thread asks.
+fn ready(checked: bool) -> wasmtime::Result<&'static Shared> {
+    let cell = &SHARED[checked as usize];
+    if cell.get().is_none() {
+        let engine = engine(OPTIONS.get().expect("the options"), checked)?;
+        let mut linker: Linker<Ctx> = Linker::new(&engine);
+        wasmtime_wasi::p1::add_to_linker_sync(&mut linker, |ctx: &mut Ctx| &mut ctx.wasi)?;
+        linker.func_wrap("alternera", "host_call", host_call)?;
+        linker.func_wrap("alternera", "body_read", body_read)?;
+        let _ = cell.set(Shared { engine, linker });
+    }
+    Ok(shared(checked))
+}
+
+fn new_store(checked: bool, limit: u64, free: u64, timeout_ms: u64) -> Store<Ctx> {
     let ctx = Ctx {
         wasi: WasiCtxBuilder::new().build_p1(),
+        checked,
+        guarded: false,
+        overran: false,
         limit,
         free,
         granted: 0,
@@ -352,8 +380,11 @@ fn new_store(limit: u64, free: u64, timeout_ms: u64) -> Store<Ctx> {
         claim_refused: false,
         resetting: false,
     };
-    let mut store = Store::new(&shared().engine, ctx);
+    let mut store = Store::new(&shared(checked).engine, ctx);
     store.limiter(|ctx| ctx);
+    if !checked {
+        return store;
+    }
     // Each tick looks at the clock rather than counting ticks: a sleeping
     // ticker wakes late (on macOS a 2 ms sleep took about 3), so a count
     // of ticks ran half as long again as the time it stood for.
@@ -366,6 +397,34 @@ fn new_store(limit: u64, free: u64, timeout_ms: u64) -> Store<Ctx> {
         }
     });
     store
+}
+
+/// Runs the guest in `f` with something to end it at the store's deadline:
+/// its own time checks, or `clock` closing its memory.
+fn within_time<R>(
+    store: &mut Store<Ctx>,
+    instance: &wasmtime::Instance,
+    f: impl FnOnce(&mut Store<Ctx>) -> R,
+) -> R {
+    let memory = instance.get_memory(&mut *store, "memory");
+    let size = |store: &Store<Ctx>| memory.map(|m| m.data_size(store)).unwrap_or(0);
+    let (base, len) = match memory {
+        Some(memory) if !store.data().checked => {
+            (memory.data_ptr(&*store) as usize, memory.data_size(&*store))
+        }
+        _ => (0, 0),
+    };
+    if store.data().checked {
+        store.set_epoch_deadline(1);
+    }
+    clock::guard(base, len, store.data().deadline);
+    store.data_mut().guarded = len > 0;
+    let result = f(store);
+    let overran = clock::unguard(size(store));
+    let ctx = store.data_mut();
+    ctx.guarded = false;
+    ctx.overran = overran;
+    result
 }
 
 // ── Host imports ────────────────────────────────────────────────────────
@@ -407,6 +466,11 @@ fn host_call(
     }
     let op = read_guest(&mut caller, memory, op_ptr, op_len)?;
     let arg = read_guest(&mut caller, memory, arg_ptr, arg_len)?;
+    if caller.data().guarded {
+        // A nested call opens this memory if it is closed: all there is, and
+        // not what a growth that failed would have added.
+        clock::resized(memory.data_size(&caller));
+    }
     write_frame(&[b"c", &(op.len() as u32).to_le_bytes(), &op, &arg]);
 
     let reply = match await_frame(b'R', true) {
@@ -499,6 +563,13 @@ fn body_read(
 /// served (`nested`), the node may load modules and run nested calls on
 /// this port. `None` is a cancel.
 fn await_frame(want: u8, nested: bool) -> Option<Vec<u8>> {
+    clock::waiting(true);
+    let frame = answer_to(want, nested);
+    clock::waiting(false);
+    frame
+}
+
+fn answer_to(want: u8, nested: bool) -> Option<Vec<u8>> {
     loop {
         let frame = read_frame();
         match frame.first().copied() {
@@ -520,6 +591,7 @@ struct Loaded {
     pre: InstancePre<Ctx>,
     initialize: bool,
     pinned: bool,
+    checked: bool,
     used: u64,
 }
 
@@ -545,17 +617,19 @@ fn load(frame: &[u8]) {
     let mut c = Cursor::new(frame);
     c.u8();
     let digest: [u8; 32] = c.take(32).try_into().unwrap();
-    let pinned = c.u8() == 1;
+    let flags = c.u8();
+    let (pinned, checked) = (flags & PINNED != 0, flags & UNCHECKED == 0);
     let path = String::from_utf8_lossy(c.rest()).into_owned();
 
-    let loaded = unsafe { Module::deserialize_file(&shared().engine, Path::new(&path)) }
-        .and_then(|module| {
+    let loaded = ready(checked)
+        .and_then(|shared| {
+            let module = unsafe { Module::deserialize_file(&shared.engine, Path::new(&path)) }?;
             let missing = missing_exports(&module);
             if !missing.is_empty() {
                 return Err(wasmtime::format_err!("the module does not export {}", missing.join(", ")));
             }
             let initialize = module.get_export("_initialize").is_some();
-            let pre = shared().linker.instantiate_pre(&module)?;
+            let pre = shared.linker.instantiate_pre(&module)?;
             Ok((pre, initialize))
         });
 
@@ -563,7 +637,7 @@ fn load(frame: &[u8]) {
         Ok((pre, initialize)) => {
             with_modules(|modules| {
                 let used = USES.fetch_add(1, Ordering::Relaxed);
-                modules.insert(digest, Loaded { pre, initialize, pinned, used });
+                modules.insert(digest, Loaded { pre, initialize, pinned, checked, used });
                 evict(modules);
             });
             write_frame(&[b"l", &[0, initialize as u8]]);
@@ -671,7 +745,6 @@ fn take_kept(
     ctx.claim_refused = false;
     ctx.resetting = false;
     ctx.deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    kept.store.set_epoch_deadline(1);
     Some(kept)
 }
 
@@ -697,8 +770,8 @@ fn keep(mut kept: Kept) {
     let ctx = kept.store.data_mut();
     ctx.resetting = true;
     ctx.deadline = Instant::now() + Duration::from_millis(RESET_MS);
-    kept.store.set_epoch_deadline(1);
-    if !matches!(reset.call(&mut kept.store, ()), Ok(1)) {
+    let reset = within_time(&mut kept.store, &kept.instance, |store| reset.call(store, ()));
+    if !matches!(reset, Ok(1)) {
         return;
     }
     with_kept(|all| {
@@ -730,11 +803,11 @@ fn call(frame: &[u8], nested: bool) {
     let found = with_modules(|modules| {
         modules.get_mut(&digest).map(|m| {
             m.used = USES.fetch_add(1, Ordering::Relaxed);
-            (m.pre.clone(), m.initialize, m.pinned)
+            (m.pre.clone(), m.initialize, m.pinned, m.checked)
         })
     });
 
-    let label = label.filter(|_| matches!(found, Some((_, _, true))));
+    let label = label.filter(|_| matches!(found, Some((_, _, true, _))));
     let mut reused = false;
     let (outcome, store, instance, calls) = match found {
         None => (
@@ -743,7 +816,7 @@ fn call(frame: &[u8], nested: bool) {
             None,
             0,
         ),
-        Some((pre, initialize, _)) => {
+        Some((pre, initialize, _, checked)) => {
             match label.and_then(|label| take_kept(&digest, &label, limit, free, timeout_ms)) {
                 Some(Kept { mut store, instance, calls, .. }) => {
                     reused = true;
@@ -751,7 +824,7 @@ fn call(frame: &[u8], nested: bool) {
                     (outcome, Some(store), Some(instance), calls)
                 }
                 None => {
-                    let mut store = new_store(limit, free, timeout_ms);
+                    let mut store = new_store(checked, limit, free, timeout_ms);
                     let (outcome, instance) =
                         run(&mut store, &pre, initialize, &export, flags, input);
                     (outcome, Some(store), instance, 0)
@@ -811,7 +884,7 @@ fn run_in(
     let memory = instance.get_memory(&mut *store, "memory");
     let size = |store: &Store<Ctx>| memory.map(|m| m.data_size(store) as u64).unwrap_or(0);
 
-    let result: wasmtime::Result<Vec<u8>> = (|| {
+    let result: wasmtime::Result<Vec<u8>> = within_time(store, instance, |store| {
         if initialize {
             instance
                 .get_typed_func::<(), ()>(&mut *store, "_initialize")?
@@ -846,13 +919,18 @@ fn run_in(
         let mut reply = vec![0u8; len];
         memory.read(&*store, ptr, &mut reply)?;
         Ok(reply)
-    })();
+    });
 
     match result {
         Ok(reply) => Outcome { kind: OK, memory: size(store), payload: reply },
         Err(error) => {
             let memory_now = size(store);
-            let interrupted = matches!(error.downcast_ref::<Trap>(), Some(Trap::Interrupt));
+            let interrupted = match error.downcast_ref::<Trap>() {
+                Some(Trap::Interrupt) => true,
+                // What reading closed memory comes to.
+                Some(Trap::MemoryOutOfBounds) => store.data().overran,
+                _ => false,
+            };
             if store.data().cancelled || interrupted {
                 return Outcome { kind: TIMEOUT, memory: memory_now, payload: Vec::new() };
             }
@@ -903,8 +981,7 @@ fn refused_after_trap(store: &mut Store<Ctx>, instance: &wasmtime::Instance) -> 
         Ok(func) => {
             let deadline = store.data().deadline.min(now + Duration::from_millis(1_000));
             store.data_mut().deadline = deadline;
-            store.set_epoch_deadline(1);
-            matches!(func.call(&mut *store, ()), Ok(1))
+            matches!(within_time(store, instance, |store| func.call(store, ())), Ok(1))
         }
         Err(_) => false,
     }
@@ -918,10 +995,11 @@ fn memory_refusal(text: &str) -> bool {
 // ── Modes ───────────────────────────────────────────────────────────────
 
 fn serve(o: Options) {
-    if let Err(error) = setup(&o) {
+    KEEP.store(o.keep as u64, Ordering::Relaxed);
+    setup(o);
+    if let Err(error) = ready(false) {
         fail(&format!("the engine could not be made: {error:?}"));
     }
-    KEEP.store(o.keep as u64, Ordering::Relaxed);
     *IO.lock().unwrap() = Some(Io {
         input: BufReader::with_capacity(1 << 16, io::stdin()),
         output: BufWriter::with_capacity(1 << 16, io::stdout()),
@@ -943,11 +1021,13 @@ fn serve(o: Options) {
 
 /// One line on stdout: `ok INIT ABI`, `missing NAMES` or `error TEXT`.
 fn compile(input: &str, output: &str, o: Options) {
-    if let Err(error) = setup(&o) {
-        fail(&format!("the engine could not be made: {error:?}"));
-    }
+    let checked = o.time_checks;
+    let probe_limit = o.max_memory.min(64 * 1024 * 1024);
+    setup(o);
+    let shared = ready(checked)
+        .unwrap_or_else(|error| fail(&format!("the engine could not be made: {error:?}")));
     let wasm = std::fs::read(input).unwrap_or_else(|e| fail(&format!("cannot read {input}: {e}")));
-    let module = match Module::new(&shared().engine, &wasm) {
+    let module = match Module::new(&shared.engine, &wasm) {
         Ok(module) => module,
         Err(error) => return answer(&format!("error compile {}", one_line(&format!("{error:?}")))),
     };
@@ -955,13 +1035,12 @@ fn compile(input: &str, output: &str, o: Options) {
     if !missing.is_empty() {
         return answer(&format!("missing {}", missing.join(",")));
     }
-    let pre = match shared().linker.instantiate_pre(&module) {
+    let pre = match shared.linker.instantiate_pre(&module) {
         Ok(pre) => pre,
         Err(error) => return answer(&format!("error link {}", one_line(&format!("{error:?}")))),
     };
     let initialize = module.get_export("_initialize").is_some();
-    let probe_limit = o.max_memory.min(64 * 1024 * 1024);
-    let mut store = new_store(probe_limit, u64::MAX, 5_000);
+    let mut store = new_store(checked, probe_limit, u64::MAX, 5_000);
     let (outcome, _) = run(&mut store, &pre, initialize, "alternera_abi", 0, &[]);
     drop(store);
     if outcome.kind != OK {
@@ -1022,6 +1101,6 @@ fn main() {
             compile(&args[2], &args[3], o);
         }
         Some("version") => println!("alternera_wasm_host protocol {PROTOCOL} wasmtime {WASMTIME} abi {ABI}"),
-        _ => fail("usage: alternera_wasm_host serve|compile IN OUT|version [--max-memory BYTES] [--instances N] [--keep-resident BYTES] [--keep N]"),
+        _ => fail("usage: alternera_wasm_host serve|compile IN OUT|version [--max-memory BYTES] [--instances N] [--keep-resident BYTES] [--keep N] [--time-checks 0|1]"),
     }
 }

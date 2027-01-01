@@ -127,7 +127,7 @@ defmodule Alternera.PluginWasmFramework.Modules do
   defp read(path, runtime) do
     case File.read(path) do
       {:ok, wasm} ->
-        with {:ok, entry} <- prepare(wasm, runtime) do
+        with {:ok, entry} <- prepare(wasm, runtime, preparer(runtime)) do
           # A shipped language's module: every call of its plugin wants it.
           if function_exported?(runtime, :preload, 1), do: runtime.preload(entry.prepared)
           :persistent_term.put({__MODULE__, :path, runtime, path}, entry)
@@ -141,16 +141,27 @@ defmodule Alternera.PluginWasmFramework.Modules do
     end
   end
 
+  # A file `load/2` reads is a package's own, never an upload
+  # (`UploadedModules` keeps those).
+  defp preparer(runtime) do
+    if Code.ensure_loaded?(runtime) and function_exported?(runtime, :prepare_shipped, 1),
+      do: :prepare_shipped,
+      else: :prepare
+  end
+
   @doc "Compiles `wasm` (once per node per digest) and answers its entry."
   @spec prepare(binary(), module()) :: {:ok, t()} | {:error, String.t()}
-  def prepare(wasm, runtime \\ Runtime.impl()) when is_binary(wasm) do
+  def prepare(wasm, runtime \\ Runtime.impl()) when is_binary(wasm),
+    do: prepare(wasm, runtime, :prepare)
+
+  defp prepare(wasm, runtime, preparer) do
     digest = digest(wasm)
 
     case usable_entry(runtime, digest) do
       nil ->
         :global.trans(
           {key(runtime, digest), self()},
-          fn -> compile_once(wasm, digest, runtime) end,
+          fn -> compile_once(wasm, digest, runtime, preparer) end,
           [node()]
         )
 
@@ -161,9 +172,9 @@ defmodule Alternera.PluginWasmFramework.Modules do
 
   # Under the digest's lock: a process that waited on another's compile
   # finds its entry instead of compiling again.
-  defp compile_once(wasm, digest, runtime) do
+  defp compile_once(wasm, digest, runtime, preparer) do
     case usable_entry(runtime, digest) do
-      nil -> compile(wasm, digest, runtime)
+      nil -> compile(wasm, digest, runtime, preparer)
       entry -> {:ok, entry}
     end
   end
@@ -187,10 +198,10 @@ defmodule Alternera.PluginWasmFramework.Modules do
     end
   end
 
-  defp compile(wasm, digest, runtime) do
+  defp compile(wasm, digest, runtime, preparer) do
     started = System.monotonic_time(:millisecond)
 
-    case runtime.prepare(wasm) do
+    case apply(runtime, preparer, [wasm]) do
       {:ok, prepared} ->
         entry = %{digest: digest, runtime: runtime, prepared: prepared}
         :persistent_term.put(key(runtime, digest), entry)

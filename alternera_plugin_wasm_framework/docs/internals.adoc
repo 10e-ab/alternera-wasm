@@ -228,7 +228,7 @@ and the example modules' `priv/examples/THIRD_PARTY_NOTICES.txt` from
 theirs; rerun it after a lock change. CI runs it with `--check`, which
 fails on a stale file.
 
-The engine: Cranelift at speed, epoch interruption, exceptions on (Lua
+The engine: Cranelift at speed, exceptions on (Lua
 5.4's guest needs them), `memory64` off, copy-on-write memory images and
 the pooling allocator, sized from the program's arguments (the same for
 every process and the compile process, so a compiled file loads in any
@@ -236,11 +236,10 @@ of them): one memory and at most 4 tables of 1,000,000 elements per
 instance, 9 instances per process (one per nested call: the runner's
 depth limit plus one) and the kept ones beside them, memories of at most `max_memory_mib` (the node's
 ceiling per call) and 2 MiB of a reset instance's memory kept resident
-(`:keep_resident_bytes`). A thread ticks the epoch every 2 ms, and each
-tick compares the clock with the call's deadline rather than counting
-ticks: a sleeping ticker wakes late (on macOS a 2 ms sleep took about
-3), and a count of ticks ran half as long again as the time it stood
-for. A call
+(`:keep_resident_bytes`). A process has two such engines, which differ in
+the time checks below: the one for shipped modules from its start, the
+other, with a pool of its own, from the first uploaded module it loads.
+A call
 gets a fresh instance, unless one is kept for it
 (<<wasm-framework-kept>>), whose store has the same empty WASI context and
 limits as wasmex's; after a trap the host asks
@@ -253,9 +252,43 @@ answer. The process sets no core dumps and, on Linux,
 `PR_SET_PDEATHSIG`, so it dies with the node there; it serves on a
 thread with a 64 MiB stack.
 
-The protocol (`Runtime.Port.Protocol`, version 2) is one tag byte and
+[[wasm-framework-deadline]]
+A clock on a thread of its own (`clock.rs`) ends a guest at its deadline,
+looking every 2 ms. How depends on who wrote the module:
+
+* An uploaded module (`prepare/1`) is compiled with Wasmtime's epoch
+checks, in every loop and function. The clock moves the epoch on, and the
+check then compares the time with the call's deadline. Any guest ends.
+* A shipped one, a language's interpreter (`prepare_shipped/1`, which
+`Modules.load/2` uses), is compiled without them: they cost Lua about a
+quarter of its time. At the deadline the clock closes the guest's memory
+(`mprotect` with `PROT_NONE`). An interpreter reads its memory all the
+time, so its next read traps, and an out-of-bounds trap in a call whose
+memory was closed is a time-out. The memory is opened again before the
+instance goes back to the pool.
+
+Native code reads guest memory too: the runtime's `memory.copy` and
+`memory.fill`, WASI, the host's own copies. A fault there is no trap and
+would end the process. The program's own fault handler, which Wasmtime's
+passes every fault outside compiled code to, opens the 64 KiB around it
+and lets the code go on; the rest stays closed, so the guest traps once it
+runs again, and the clock closes the piece again at its next look. On
+macOS this needs Wasmtime to take faults as signals
+(`macos_use_mach_ports(false)`). Calls in a process are guarded as a
+stack: only the one that runs is closed, and a nested call first opens the
+one it came from, which closes again when the nested one has ended. How
+much there is to close follows the guest's growth, and only upwards: the
+heap Wasmtime keeps caught exceptions in grows through the same hook.
+
+A guest that loops without touching its memory is not stopped this way. The
+node then kills the process after the call's grace (below), and a process
+whose guest has run on for 5 s past its deadline, its node gone, ends
+itself; what the guest waited for the node does not count. An uploaded module may hold such a loop, which is why it keeps the
+checks.
+
+The protocol (`Runtime.Port.Protocol`, version 3) is one tag byte and
 little-endian fields. The node sends `H` hello, `L` load (digest,
-pinned, the compiled file's path), `U` unload, `C` call (digest, flags,
+flags: pinned, compiled without time checks; the compiled file's path), `U` unload, `C` call (digest, flags,
 the time left of the call's deadline after the checkout, the slot and
 any load, memory limit, free bytes, export, the 32-byte label when its
 flag is set, input), `R` a host call's

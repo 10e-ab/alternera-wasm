@@ -5,9 +5,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
   little-endian fields, then bytes to its end. The framework's own frames
   (`PluginWasmFramework.Frame`) travel inside as bytes.
 
-  Node to host: `H` hello; `L` load (digest, pinned, the compiled file's
-  path); `U` unload; `C` call (digest, flags, timeout ms, memory bytes,
-  free bytes, export, label, input); `R` a host call's answer (1 and the reply,
+  Node to host: `H` hello; `L` load (digest, flags: pinned 1, compiled
+  without time checks 2; the compiled file's path); `U` unload; `C` call
+  (digest, flags, timeout ms, memory bytes, free bytes, export, label, input); `R` a host call's answer (1 and the reply,
   or 0: refused); `B` a body piece (1 and the bytes, or 0: no such body);
   `G` a growth answer (1 allowed, 0 refused); `X` cancel.
 
@@ -24,7 +24,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
   the port reads every frame there is.
   """
 
-  @version 2
+  @version 3
+  @pinned 1
+  @unchecked 2
   @takes_input 1
   @labelled 2
 
@@ -46,9 +48,13 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
 
   def decode_hello(_other), do: :error
 
-  @spec load(binary(), boolean(), Path.t()) :: iodata()
-  def load(<<_::binary-size(32)>> = raw, pinned?, path),
-    do: ["L", raw, if(pinned?, do: 1, else: 0), path]
+  @doc "A load of a compiled module (`t:PluginWasmFramework.Runtime.Port.t/0`)."
+  @spec load(struct(), boolean()) :: iodata()
+  def load(%{raw: <<_::binary-size(32)>> = raw} = module, pinned?) do
+    flags = if pinned?, do: @pinned, else: 0
+    flags = if module.time_checks?, do: flags, else: flags + @unchecked
+    ["L", raw, flags, module.path]
+  end
 
   @spec call(binary(), String.t(), iodata() | :none, map(), non_neg_integer()) :: iodata()
   def call(<<_::binary-size(32)>> = raw, export, input, limits, free) do
@@ -141,10 +147,10 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
   in time: the host may still answer, so the process must not serve
   another call.
   """
-  @spec load_into(port(), binary(), boolean(), Path.t(), non_neg_integer()) ::
+  @spec load_into(port(), struct(), boolean(), non_neg_integer()) ::
           :ok | {:error, String.t()} | {:no_answer, String.t()}
-  def load_into(port, raw, pinned?, path, timeout \\ 30_000) when is_integer(timeout) do
-    case send_frame(port, load(raw, pinned?, path), now() + timeout) do
+  def load_into(port, module, pinned?, timeout \\ 30_000) when is_integer(timeout) do
+    case send_frame(port, load(module, pinned?), now() + timeout) do
       :ok -> loaded(port, timeout)
       :closed -> {:error, "the host's port is closed"}
       :timeout -> {:no_answer, "the host read nothing for #{timeout} ms"}
