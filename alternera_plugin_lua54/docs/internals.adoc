@@ -129,8 +129,15 @@ formats and error messages (`DateTime.to_iso8601`'s precision rules);
 start of each call. `random.int`, `random.string` and `random.pick` are
 the prelude's, on `math.random`.
 
-Not there yet: `os.date` and the other `os` functions, `random.seed`,
-`xml`, and the options of `json.encode`, which raise naming themselves.
+`json.encode`'s options become flags in the prelude (`omitted`), which the
+glue's writer takes: an entry is written first and taken back, the buffer
+cut to where it began, when it turns out to be a null or an empty object
+or array that the options leave out. A container's own entries are settled
+before its parent asks about it, so the innermost goes first, as in
+Script's `Script.Omit`, and nothing is built twice.
+
+Not there yet: `os.date` and the other `os` functions, `random.seed` and
+`xml`.
 `json.decode` builds every table at once; its `lazy` option is accepted
 and changes nothing.
 
@@ -155,4 +162,4 @@ numbers, errors, the store, time, identifiers and randomness. The proxy's
 `test/alternera/plugins/lua54_conformance_test.exs` runs every
 `ScriptConformance` case through the step: 254 of 288 pass, 3 differ on
 purpose (a memory limit is `memory_limit`) and 31 use what the step does
-not offer (records, `xml`, `os`, `random.seed`, `json.encode` options).
+not offer (records, `xml`, `os`, `random.seed`).

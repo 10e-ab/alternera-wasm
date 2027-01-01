@@ -540,12 +540,34 @@ static int number_text(lua_State *L, int idx, char *tmp, size_t size) {
 /* Writing a Lua value as JSON text: an array is a table marked as one whose
  * keys are all 1..n, or an unmarked one whose keys are exactly 1..n; an
  * object writes its recorded keys first, then the others in Luerl's
- * order. */
+ * order.
+ *
+ * `omit` is what json.encode's options leave out (OMIT_*). An entry is
+ * written first and taken back when it turns out to be one of those
+ * (`dropped`), so an object or array that only held such entries is empty
+ * by the time its own parent asks: the innermost goes first. `last` says
+ * what `walk` just wrote. The value itself is never left out. */
+enum { OMIT_NULL_KEYS = 1, OMIT_NULL_ELEMENTS = 2, OMIT_EMPTY = 4 };
+enum { WROTE_VALUE, WROTE_NULL, WROTE_EMPTY };
+
 typedef struct {
   lua_State *L;
   buf_t *b;
+  int omit;
+  int last;
   char err[256];
 } walk_t;
+
+/* Takes back what was written since `mark` when it is a null or an empty
+ * object or array that `omit` leaves out; whether it did. `nulls` is the
+ * flag for a null in this place, a key's value or an element. */
+static int dropped(walk_t *w, size_t mark, int nulls) {
+  int drop = w->last == WROTE_NULL    ? w->omit & nulls
+             : w->last == WROTE_EMPTY ? w->omit & OMIT_EMPTY
+                                      : 0;
+  if (drop) w->b->n = mark;
+  return drop != 0;
+}
 
 static int walk(walk_t *w, int idx, int depth);
 
@@ -578,6 +600,7 @@ static int walk_table(walk_t *w, int idx, int depth) {
   idx = lua_absindex(L, idx);
   if (is_reg(L, idx, K_NULL)) {
     buf_add(w->b, "null", 4);
+    w->last = WROTE_NULL;
     return 0;
   }
   if (is_reg(L, idx, K_OMIT)) {
@@ -611,25 +634,24 @@ static int walk_table(walk_t *w, int idx, int depth) {
   else if (kind == 1) array = 0;
   else array = count > 0 && all_index && max == count;
 
+  int first = 1;
   if (array) {
     buf_byte(w->b, '[');
     for (lua_Integer i = 1; i <= max; i++) {
-      if (i > 1) buf_byte(w->b, ',');
-      if (lua_rawgeti(L, idx, i) == LUA_TNIL) {
-        lua_pop(L, 1);
-        buf_add(w->b, "null", 4);
-        continue;
-      }
+      size_t mark = w->b->n;
+      if (!first) buf_byte(w->b, ',');
+      lua_rawgeti(L, idx, i); /* nil, a hole, is written as null */
       if (walk(w, -1, depth + 1)) return -1;
       lua_pop(L, 1);
+      if (!dropped(w, mark, OMIT_NULL_ELEMENTS)) first = 0;
     }
     buf_byte(w->b, ']');
+    w->last = first ? WROTE_EMPTY : WROTE_VALUE;
     return 0;
   }
 
   /* An object: its recorded keys that are still there, then the rest. */
   buf_byte(w->b, '{');
-  int first = 1;
   lua_Integer written = 0;
   int have_order = 0;
   if (lua_getmetatable(L, idx)) {
@@ -652,12 +674,13 @@ static int walk_table(walk_t *w, int idx, int depth) {
       lua_pushvalue(L, -2);
       lua_pushboolean(L, 1);
       lua_rawset(L, seen);
+      size_t mark = w->b->n;
       if (!first) buf_byte(w->b, ',');
-      first = 0;
       if (walk_key(w, -2)) return -1;
       buf_byte(w->b, ':');
       if (walk(w, -1, depth + 1)) return -1;
       lua_pop(L, 2);
+      if (!dropped(w, mark, OMIT_NULL_KEYS)) first = 0;
       written++;
     }
   }
@@ -669,25 +692,29 @@ static int walk_table(walk_t *w, int idx, int depth) {
       lua_rawgeti(L, keys, i);
       lua_pushvalue(L, -1);
       lua_rawget(L, idx);
+      size_t mark = w->b->n;
       if (!first) buf_byte(w->b, ',');
-      first = 0;
       if (walk_key(w, -2)) return -1;
       buf_byte(w->b, ':');
       if (walk(w, -1, depth + 1)) return -1;
       lua_pop(L, 2);
+      if (!dropped(w, mark, OMIT_NULL_KEYS)) first = 0;
     }
     lua_pop(L, 1);
   }
   lua_pop(L, 2);
   buf_byte(w->b, '}');
+  w->last = first ? WROTE_EMPTY : WROTE_VALUE;
   return 0;
 }
 
 static int walk(walk_t *w, int idx, int depth) {
   lua_State *L = w->L;
+  w->last = WROTE_VALUE;
   switch (lua_type(L, idx)) {
     case LUA_TNIL:
       buf_add(w->b, "null", 4);
+      w->last = WROTE_NULL;
       return 0;
     case LUA_TBOOLEAN:
       if (lua_toboolean(L, idx)) buf_add(w->b, "true", 4);
@@ -738,12 +765,13 @@ static int walk(walk_t *w, int idx, int depth) {
   }
 }
 
-/* The value at `idx` as JSON text, pushed; 0, or -1 with the reason pushed.
- * The text is built outside Lua's heap and copied in once. */
-static int to_json(lua_State *L, int idx) {
+/* The value at `idx` as JSON text without what `omit` (OMIT_*) leaves out,
+ * pushed; 0, or -1 with the reason pushed. The text is built outside Lua's
+ * heap and copied in once. */
+static int to_json(lua_State *L, int idx, int omit) {
   idx = lua_absindex(L, idx);
   buf_t b = {0};
-  walk_t w = {L, &b, {0}};
+  walk_t w = {.L = L, .b = &b, .omit = omit};
   int top = lua_gettop(L);
   int status = walk(&w, idx, 0);
   lua_settop(L, top);
@@ -1109,9 +1137,11 @@ static int l_encoded_kind(lua_State *L) {
   return 1;
 }
 
+/* __json_encode(value, omit): the text; `omit` is OMIT_* added up, 0 when
+ * left out. */
 static int l_json_encode(lua_State *L) {
   luaL_checkany(L, 1);
-  if (to_json(L, 1)) return script_raise(L, "json.encode: %s", lua_tostring(L, -1));
+  if (to_json(L, 1, (int)luaL_optinteger(L, 2, 0))) return script_raise(L, "json.encode: %s", lua_tostring(L, -1));
   note_encoded(L, -1);
   return 1;
 }
@@ -1212,7 +1242,7 @@ static int l_host(lua_State *L) {
   while (n > 1 && lua_isnil(L, n)) n--;
 
   buf_t b = {0};
-  walk_t w = {L, &b, {0}};
+  walk_t w = {.L = L, .b = &b};
   buf_byte(&b, '[');
   for (int i = 2; i <= n; i++) {
     if (i > 2) buf_byte(&b, ',');

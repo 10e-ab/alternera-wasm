@@ -150,6 +150,14 @@ order of its arguments, and an empty `json.decode`d array stays an
 array. `json.decode` builds every table at once; its `lazy` option is
 accepted and changes nothing.
 
+`json.encode(v, { omit_nulls = "objects", omit_empty = true })` leaves
+things out, by Script's rules. `omit_nulls` says where a null is dropped:
+`"none"` (as when left out) keeps every null, `"objects"` drops an object
+key whose value is null, `"arrays"` a null element of an array, `"all"`
+both. `omit_empty = true` then also drops an object or array left empty,
+or empty to begin with, innermost first. The value itself always stays,
+`{}` at worst.
+
 `pairs` walks a table's keys in a fixed order, the one Script uses:
 integer keys first in ascending order, then the rest sorted, so a
 decoded object's keys come out sorted, not in their order in the text;
@@ -186,8 +194,7 @@ Not here yet:
 - `req.json` and `res.json`: decode the body with `json.decode(req.body)`;
 - `os.date`, `os.time`, `os.clock` and `os.difftime`;
 - `random.seed`;
-- `xml`;
-- the options of `json.encode` (`omit_nulls`, `omit_empty`).
+- `xml`.
 
 ## Errors
 

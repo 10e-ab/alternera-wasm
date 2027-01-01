@@ -33,4 +33,4 @@ a thing the language does not have.
 | Write to the proxy's log | `log`, `console.log` (at most 50 lines a run) | `log` (at most 50 lines a run) |
 | The time | `Date` (in UTC) | `now`, `time.add` |
 | Random values | `Math.random` | `uuid`, `random.int`, `random.string`, `random.pick`, `math.random` |
-| Not there yet | `uuid`, `now`, `xml`, `resources.*`, `req.json` | `os.date`, `os.time`, `xml`, `resources.*`, `req.json`, the options of json.encode |
+| Not there yet | `uuid`, `now`, `xml`, `resources.*`, `req.json` | `os.date`, `os.time`, `xml`, `resources.*`, `req.json` |

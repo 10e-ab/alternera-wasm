@@ -22,6 +22,11 @@ defmodule Alternera.Plugins.Lua54ApiTest do
       })
   }
 
+  # A body with a null or an empty container in every place json.encode's
+  # options look, and a source that writes it again with the options given.
+  @holes ~s({"a":null,"l":[null,1,[null],{"x":null}],"o":{"in":{"n":null}},"e":{},"f":[],"s":"","z":0,"b":false})
+  @reencode "return (json.encode(json.decode(req.body)OPTIONS))"
+
   # {name, source, options, expectation}. Options: :settings (merged over
   # a request step on the body "kit body"), :phase, :message, :body_mib (a
   # body of that many MiB instead), :context. Each test runs in a tenant of
@@ -196,9 +201,42 @@ defmodule Alternera.Plugins.Lua54ApiTest do
     {"a script's own memory error is a script error", ~s|error("not enough memory", 0)|, [],
      {:error, :script_error, "not enough memory"}},
     {"log answers nothing", ~s|log("a", 1)\nreturn "logged"|, [], {:body, "logged"}},
-    {"json.encode's options are not here yet", ~s|return json.encode({}, {})|, [],
+    {"json.encode without options keeps nulls and empties",
+     String.replace(@reencode, "OPTIONS", ~s|, nil|), [message: " " <> @holes], {:body, @holes}},
+    {"json.encode with a starter's defaults keeps them too",
+     String.replace(@reencode, "OPTIONS", ~s|, {omit_nulls = "none", omit_empty = false}|),
+     [message: " " <> @holes], {:body, @holes}},
+    {"json.encode omits nulls in objects",
+     String.replace(@reencode, "OPTIONS", ~s|, {omit_nulls = "objects"}|), [message: @holes],
+     {:body, ~s({"l":[null,1,[null],{}],"o":{"in":{}},"e":{},"f":[],"s":"","z":0,"b":false})}},
+    {"json.encode omits nulls in arrays",
+     String.replace(@reencode, "OPTIONS", ~s|, {omit_nulls = "arrays"}|), [message: @holes],
+     {:body,
+      ~s({"a":null,"l":[1,[],{"x":null}],"o":{"in":{"n":null}},"e":{},"f":[],"s":"","z":0,"b":false})}},
+    {"json.encode omits what is empty and keeps nulls",
+     String.replace(@reencode, "OPTIONS", ~s|, {omit_empty = true}|), [message: @holes],
+     {:body,
+      ~s({"a":null,"l":[null,1,[null],{"x":null}],"o":{"in":{"n":null}},"s":"","z":0,"b":false})}},
+    {"json.encode omits nulls, then what they left empty",
+     String.replace(@reencode, "OPTIONS", ~s|, {omit_nulls = "all", omit_empty = true}|),
+     [message: @holes], {:body, ~s({"l":[1],"s":"","z":0,"b":false})}},
+    {"json.encode never omits the value itself",
+     ~S|local o = {omit_nulls = "all", omit_empty = true}
+     return json.encode(obj("a", nil), o) .. json.encode(arr(nil, arr()), o) .. json.encode(nil, o)|,
+     [], {:body, "{}[]null"}},
+    {"json.encode omits among keys the script added",
+     ~S|local t = json.decode('{"a":null,"b":1}') t.d = json.null t.c = 2
+     return json.encode(t, {omit_nulls = "objects"})|, [],
+     {:typed, ~s({"b":1,"c":2}), "application/json"}},
+    {"json.encode refuses an omit_nulls it does not know",
+     ~s|local x = 1\nreturn json.encode({}, {omit_nulls = "some"})|, [],
      {:error, :script_error,
-      "line 1: json.encode: options are not available in Lua 5.4 yet; encode the value as it is"}}
+      ~s(line 2: json.encode: omit_nulls must be "none", "objects", "arrays" or "all", got "some")}},
+    {"json.encode refuses an omit_empty that is no boolean",
+     ~s|return json.encode({}, {omit_empty = 1})|, [],
+     {:error, :script_error, "line 1: json.encode: omit_empty must be true or false, got 1"}},
+    {"json.encode refuses options that are no table", ~s|return json.encode({}, "all")|, [],
+     {:error, :script_error, "line 1: json.encode: options must be a table"}}
   ]
 
   for {name, source, options, expectation} <- @cases do
