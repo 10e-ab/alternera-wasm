@@ -28,6 +28,11 @@
  *   trap               traps
  *   global             returns "fresh" and sets a global; returns "reused"
  *                      when the global was already set
+ *   keep WHAT          returns what the last reset came to ("none" before
+ *                      any) and lets the instance be kept, doing WHAT in
+ *                      the reset: nothing, host (a host call), body (a body
+ *                      read) or grow (8 MiB); every other command's
+ *                      instance goes
  *
  * alternera_check reports a line that starts with "!" as a syntax error.
  */
@@ -38,6 +43,8 @@
 #include <string.h>
 
 static int global_set = 0;
+static char keep_what = 0; /* the first letter of keep's WHAT */
+static const char *reset_came_to = "none";
 
 static int starts(alternera_bytes text, const char *word, alternera_bytes *rest) {
   size_t n = strlen(word);
@@ -128,6 +135,7 @@ ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len
                            alternera_none, alternera_none, alternera_none);
   }
   alternera_bytes source = request.source, rest;
+  keep_what = 0;
 
   if (starts(source, "return", &rest)) return returned(rest, 0, alternera_none);
   if (starts(source, "json", &rest)) return returned(rest, ALTERNERA_VALUE_JSON, alternera_none);
@@ -175,8 +183,36 @@ ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len
     global_set = 1;
     return returned(alternera_str(was ? "reused" : "fresh"), 0, alternera_none);
   }
+  if (starts(source, "keep", &rest)) {
+    keep_what = rest.len ? rest.ptr[0] : 'n';
+    return returned(alternera_str(reset_came_to), 0, alternera_none);
+  }
   return alternera_reply(ALTERNERA_SCRIPT_ERROR, 0, alternera_str("unknown command"),
                          alternera_str("1"), alternera_none, alternera_none);
+}
+
+ALTERNERA_EXPORT("alternera_reset") int32_t alternera_reset(void) {
+  alternera_bytes answer, type, message;
+  char byte;
+  int done = 0;
+  switch (keep_what) {
+    case 0:
+      return 0;
+    case 'h':
+      done = alternera_host("tenant.secret", 13, "[]", 2, &answer, &type, &message) !=
+             ALTERNERA_HOST_REFUSED;
+      alternera_refused_flag = 0; /* or the next call ends as out of memory */
+      break;
+    case 'b':
+      done = alternera_body_read(ALTERNERA_REQUEST_BODY, 0, &byte, 1) >= 0;
+      break;
+    case 'g':
+      /* Not through alternera_mem_alloc, whose refusal ends the next call. */
+      done = __builtin_wasm_memory_grow(0, 128) != (size_t)-1;
+      break;
+  }
+  reset_came_to = done ? "done" : "refused";
+  return 1;
 }
 
 ALTERNERA_EXPORT("alternera_check") int64_t alternera_check(int32_t ptr, int32_t len) {

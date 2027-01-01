@@ -36,6 +36,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Binary do
   # `test/alternera/plugins/wasm_host_instances_test.exs` pins the two.
   @instances 9
   @default_keep_resident 2 * 1_048_576
+  @default_kept_instances 4
 
   @doc "The program's file name."
   @spec name() :: String.t()
@@ -98,8 +99,22 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Binary do
       "--instances",
       Integer.to_string(@instances),
       "--keep-resident",
-      Integer.to_string(keep_resident())
+      Integer.to_string(keep_resident()),
+      "--keep",
+      Integer.to_string(kept_instances())
     ]
+  end
+
+  @doc """
+  How many instances a host process keeps between calls for the steps that
+  used it last (`:kept_instances`, 4; 0 gives every call a fresh one).
+  """
+  @spec kept_instances() :: non_neg_integer()
+  def kept_instances do
+    case Application.get_env(:alternera_plugin_wasm_framework, :kept_instances) do
+      count when is_integer(count) and count >= 0 -> count
+      _unset -> @default_kept_instances
+    end
   end
 
   defp keep_resident do

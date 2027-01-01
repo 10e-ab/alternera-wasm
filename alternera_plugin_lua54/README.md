@@ -1,8 +1,8 @@
 # alternera_plugin_lua54
 
 The Lua 5.4 pipeline step (`Alternera.Plugins.Lua54`, plugin id
-`"lua54"`): a Lua 5.4 chunk with Script's API, run in a fresh WebAssembly
-instance per call on `alternera_plugin_wasm_framework`.
+`"lua54"`): a Lua 5.4 chunk with Script's API, run in WebAssembly
+on `alternera_plugin_wasm_framework`.
 
 - `priv/lua54.wasm`: the built module, committed with its SHA-256
   (`priv/lua54.wasm.sha256`), so nothing here needs a WebAssembly

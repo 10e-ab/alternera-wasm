@@ -12,6 +12,8 @@
 //!   or more memory. Calls that arrive while the host waits for a host
 //!   call's answer are nested calls, run in a store of their own on this
 //!   thread.
+//!   An instance may be kept after its call for the next one with the same
+//!   label (`KEPT`), when its guest promises that the call left nothing.
 //! * `compile IN OUT [options]`: compiles the module at IN, checks its
 //!   exports and its interface version in a throwaway instance, and writes
 //!   the compiled form to OUT. Answers one line on stdout.
@@ -39,7 +41,7 @@ use wasmtime::{
 use wasmtime_wasi::p1::WasiP1Ctx;
 use wasmtime_wasi::WasiCtxBuilder;
 
-const PROTOCOL: u16 = 1;
+const PROTOCOL: u16 = 2;
 const WASMTIME: &str = "51.0.2";
 const ABI: i32 = 0;
 
@@ -54,6 +56,14 @@ const MAX_TABLE_ELEMENTS: usize = 1_000_000;
 const MAX_TABLES: u32 = 4;
 /// Uploaded modules a serving port keeps loaded beside its pinned ones.
 const MAX_UNPINNED: usize = 64;
+/// An instance that grew past this is not kept: a large body's memory goes
+/// back at once. A fresh Lua or JavaScript instance holds 1 to 1.5 MiB. Nor
+/// is one that grew past half of what a call may take (`roomy`).
+const MAX_KEPT_BYTES: u64 = 4 * 1024 * 1024;
+/// An instance is replaced after this many calls, whatever it holds.
+const MAX_KEPT_CALLS: u32 = 10_000;
+/// How long a guest may take to reset (it takes some 10 to 30 µs).
+const RESET_MS: u64 = 50;
 /// A host call's operation name and argument, at most: a larger one is
 /// refused in the guest (`argument_too_large`) before a byte of it is
 /// copied out of guest memory (the node's `Frame.max_host_op_bytes/0`,
@@ -78,6 +88,9 @@ const NOT_LOADED: u8 = 4;
 
 // Flags of a `C` frame.
 const TAKES_INPUT: u8 = 1;
+/// The export is followed by a 32-byte label: the instance may be kept for
+/// the next call with the same one (`KEPT`).
+const LABELLED: u8 = 2;
 
 /// The engine's settings. Everything that shapes compiled code is the same
 /// in `serve` and `compile`, so a compiled file loads in every port.
@@ -85,6 +98,8 @@ struct Options {
     max_memory: u64,
     instances: u32,
     keep_resident: usize,
+    /// Instances kept between calls (`KEPT`), beside `instances`.
+    keep: u32,
 }
 
 impl Options {
@@ -93,6 +108,7 @@ impl Options {
             max_memory: 128 * 1024 * 1024,
             instances: 9,
             keep_resident: 2 * 1024 * 1024,
+            keep: 4,
         };
         let mut i = 0;
         while i < args.len() {
@@ -101,6 +117,7 @@ impl Options {
                 ("--max-memory", Some(v)) => o.max_memory = v,
                 ("--instances", Some(v)) => o.instances = v.max(1) as u32,
                 ("--keep-resident", Some(v)) => o.keep_resident = v as usize,
+                ("--keep", Some(v)) => o.keep = v.min(64) as u32,
                 (other, _) => fail(&format!("unknown or malformed option {other}")),
             }
             i += 2;
@@ -111,16 +128,17 @@ impl Options {
 
 fn engine(o: &Options) -> wasmtime::Result<Engine> {
     let mut pool = PoolingAllocationConfig::default();
-    pool.total_core_instances(o.instances)
-        .total_memories(o.instances)
-        .total_tables(o.instances * MAX_TABLES)
-        .total_gc_heaps(o.instances)
+    let instances = o.instances + o.keep;
+    pool.total_core_instances(instances)
+        .total_memories(instances)
+        .total_tables(instances * MAX_TABLES)
+        .total_gc_heaps(instances)
         .max_memories_per_module(1)
         .max_tables_per_module(MAX_TABLES)
         .table_elements(MAX_TABLE_ELEMENTS)
         .max_memory_size(o.max_memory as usize)
         .linear_memory_keep_resident(o.keep_resident)
-        .max_unused_warm_slots(o.instances);
+        .max_unused_warm_slots(instances);
 
     let mut config = Config::new();
     config
@@ -245,6 +263,9 @@ struct Ctx {
     deadline: Instant,
     cancelled: bool,
     claim_refused: bool,
+    /// The guest is resetting after its call (`keep`): the node has the
+    /// result and the port may be another call's, so nothing is asked of it.
+    resetting: bool,
 }
 
 impl ResourceLimiter for Ctx {
@@ -259,6 +280,9 @@ impl ResourceLimiter for Ctx {
             return Ok(false);
         }
         if desired > self.free && desired > self.granted && serving() {
+            if self.resetting {
+                return Ok(false);
+            }
             let want = desired.div_ceil(GROW_STEP).saturating_mul(GROW_STEP).min(self.limit);
             write_frame(&[b"g", &want.to_le_bytes()]);
             match await_frame(b'G', false) {
@@ -326,6 +350,7 @@ fn new_store(limit: u64, free: u64, timeout_ms: u64) -> Store<Ctx> {
         deadline: Instant::now() + Duration::from_millis(timeout_ms),
         cancelled: false,
         claim_refused: false,
+        resetting: false,
     };
     let mut store = Store::new(&shared().engine, ctx);
     store.limiter(|ctx| ctx);
@@ -373,7 +398,7 @@ fn host_call(
     arg_ptr: i32,
     arg_len: i32,
 ) -> wasmtime::Result<i64> {
-    if !serving() || Instant::now() >= caller.data().deadline {
+    if !serving() || caller.data().resetting || Instant::now() >= caller.data().deadline {
         return Ok(0);
     }
     let memory = memory_of(&mut caller)?;
@@ -445,7 +470,7 @@ fn body_read(
     ptr: i32,
     len: i32,
 ) -> wasmtime::Result<i32> {
-    if !serving() {
+    if !serving() || caller.data().resetting {
         return Ok(-1);
     }
     let memory = memory_of(&mut caller)?;
@@ -481,7 +506,7 @@ fn await_frame(want: u8, nested: bool) -> Option<Vec<u8>> {
             Some(b'X') => return None,
             Some(b'L') if nested => load(&frame),
             Some(b'U') if nested => unload(&frame),
-            Some(b'C') if nested => call(&frame),
+            Some(b'C') if nested => call(&frame, true),
             Some(b'H') => hello(),
             Some(tag) => violation(&format!("frame {:?} while waiting for {:?}", tag as char, want as char)),
             None => violation("an empty frame"),
@@ -568,6 +593,7 @@ fn unload(frame: &[u8]) {
     c.u8();
     let digest: [u8; 32] = c.take(32).try_into().unwrap();
     with_modules(|modules| modules.remove(&digest));
+    with_kept(|kept| kept.retain(|k| k.digest != digest));
     write_frame(&[b"u"]);
 }
 
@@ -590,10 +616,104 @@ struct Outcome {
     payload: Vec<u8>,
 }
 
-/// `C`: one export of a loaded module in a fresh instance from the pool.
-/// The result is written before the store is dropped, so Wasmtime resets
-/// the instance's slot while the node already has its answer.
-fn call(frame: &[u8]) {
+/// An instance kept after its call for the next one with its label.
+struct Kept {
+    digest: [u8; 32],
+    label: [u8; 32],
+    store: Store<Ctx>,
+    instance: wasmtime::Instance,
+    calls: u32,
+}
+
+/// The instances kept, the last used at the end. Only a call the node makes
+/// outside another takes from it or adds to it: a nested call leaves it
+/// alone, so what is kept never stands in the way of one.
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+static KEEP: AtomicU64 = AtomicU64::new(0);
+
+fn with_kept<R>(f: impl FnOnce(&mut Vec<Kept>) -> R) -> R {
+    f(&mut KEPT.lock().unwrap())
+}
+
+fn memory_size(store: &mut Store<Ctx>, instance: &wasmtime::Instance) -> u64 {
+    instance.get_memory(&mut *store, "memory").map(|m| m.data_size(&*store) as u64).unwrap_or(0)
+}
+
+/// Whether an instance leaves a call with this limit room enough. What an
+/// earlier call freed is in pieces, so a script that fits its limit in a
+/// fresh instance might not in one that has grown close to it.
+fn roomy(memory: u64, limit: u64) -> bool {
+    memory <= limit / 2
+}
+
+/// The instance kept under `label`, made ready for a call with these
+/// limits. One that holds too much for them is dropped.
+fn take_kept(
+    digest: &[u8; 32],
+    label: &[u8; 32],
+    limit: u64,
+    free: u64,
+    timeout_ms: u64,
+) -> Option<Kept> {
+    let mut kept = with_kept(|all| {
+        let at = all.iter().position(|k| k.label == *label && k.digest == *digest)?;
+        Some(all.remove(at))
+    })?;
+    let memory = memory_size(&mut kept.store, &kept.instance);
+    if memory > free || !roomy(memory, limit) {
+        return None;
+    }
+    let ctx = kept.store.data_mut();
+    ctx.limit = limit;
+    ctx.free = free;
+    ctx.granted = 0;
+    ctx.cancelled = false;
+    ctx.claim_refused = false;
+    ctx.resetting = false;
+    ctx.deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    kept.store.set_epoch_deadline(1);
+    Some(kept)
+}
+
+/// Keeps an instance whose call ended well, when its guest promises
+/// (`alternera_reset`) that nothing of the call reaches the next. The node
+/// has its answer by now and waits for nothing. Only a shipped (pinned)
+/// module is asked: its reset runs outside the call's slot and time, which an
+/// uploaded module's own code must not.
+fn keep(mut kept: Kept) {
+    let most = KEEP.load(Ordering::Relaxed) as usize;
+    kept.calls += 1;
+    let memory = memory_size(&mut kept.store, &kept.instance);
+    if most == 0
+        || kept.calls >= MAX_KEPT_CALLS
+        || memory > MAX_KEPT_BYTES
+        || !roomy(memory, kept.store.data().limit)
+    {
+        return;
+    }
+    let Ok(reset) = kept.instance.get_typed_func::<(), i32>(&mut kept.store, "alternera_reset") else {
+        return;
+    };
+    let ctx = kept.store.data_mut();
+    ctx.resetting = true;
+    ctx.deadline = Instant::now() + Duration::from_millis(RESET_MS);
+    kept.store.set_epoch_deadline(1);
+    if !matches!(reset.call(&mut kept.store, ()), Ok(1)) {
+        return;
+    }
+    with_kept(|all| {
+        if all.len() >= most {
+            all.remove(0);
+        }
+        all.push(kept);
+    });
+}
+
+/// `C`: one export of a loaded module, in the instance kept under the
+/// call's label or else a fresh one from the pool. The result is written
+/// before the instance is reset or dropped, so the node already has its
+/// answer meanwhile.
+fn call(frame: &[u8], nested: bool) {
     let mut c = Cursor::new(frame);
     c.u8();
     let digest: [u8; 32] = c.take(32).try_into().unwrap();
@@ -603,36 +723,55 @@ fn call(frame: &[u8]) {
     let free = c.u64();
     let export_len = c.u16() as usize;
     let export = String::from_utf8_lossy(c.take(export_len)).into_owned();
+    let label: Option<[u8; 32]> = (flags & LABELLED != 0).then(|| c.take(32).try_into().unwrap());
+    let label = label.filter(|_| !nested);
     let input = c.rest();
 
     let found = with_modules(|modules| {
         modules.get_mut(&digest).map(|m| {
             m.used = USES.fetch_add(1, Ordering::Relaxed);
-            (m.pre.clone(), m.initialize)
+            (m.pre.clone(), m.initialize, m.pinned)
         })
     });
 
-    let (outcome, store) = match found {
+    let label = label.filter(|_| matches!(found, Some((_, _, true))));
+    let mut reused = false;
+    let (outcome, store, instance, calls) = match found {
         None => (
             Outcome { kind: NOT_LOADED, memory: 0, payload: Vec::new() },
             None,
+            None,
+            0,
         ),
-        Some((pre, initialize)) => {
-            let mut store = new_store(limit, free, timeout_ms);
-            let outcome = run(&mut store, &pre, initialize, &export, flags, input);
-            (outcome, Some(store))
+        Some((pre, initialize, _)) => {
+            match label.and_then(|label| take_kept(&digest, &label, limit, free, timeout_ms)) {
+                Some(Kept { mut store, instance, calls, .. }) => {
+                    reused = true;
+                    let outcome = run_in(&mut store, &instance, false, &export, flags, input);
+                    (outcome, Some(store), Some(instance), calls)
+                }
+                None => {
+                    let mut store = new_store(limit, free, timeout_ms);
+                    let (outcome, instance) =
+                        run(&mut store, &pre, initialize, &export, flags, input);
+                    (outcome, Some(store), instance, 0)
+                }
+            }
         }
     };
 
     write_frame(&[
         b"r",
-        &[outcome.kind],
+        &[outcome.kind, reused as u8],
         &outcome.memory.to_le_bytes(),
         &outcome.payload,
     ]);
-    drop(store);
+    if let (Some(label), OK, Some(store), Some(instance)) = (label, outcome.kind, store, instance) {
+        keep(Kept { digest, label, store, instance, calls });
+    }
 }
 
+/// A call in a fresh instance, answered with it.
 fn run(
     store: &mut Store<Ctx>,
     pre: &InstancePre<Ctx>,
@@ -640,7 +779,7 @@ fn run(
     export: &str,
     flags: u8,
     input: &[u8],
-) -> Outcome {
+) -> (Outcome, Option<wasmtime::Instance>) {
     let instance = match pre.instantiate(&mut *store) {
         Ok(instance) => instance,
         Err(error) => {
@@ -650,13 +789,25 @@ fn run(
             } else {
                 TRAP
             };
-            return Outcome {
+            let outcome = Outcome {
                 kind,
                 memory: 0,
                 payload: format!("the module could not be instantiated: {text}").into_bytes(),
             };
+            return (outcome, None);
         }
     };
+    (run_in(store, &instance, initialize, export, flags, input), Some(instance))
+}
+
+fn run_in(
+    store: &mut Store<Ctx>,
+    instance: &wasmtime::Instance,
+    initialize: bool,
+    export: &str,
+    flags: u8,
+    input: &[u8],
+) -> Outcome {
     let memory = instance.get_memory(&mut *store, "memory");
     let size = |store: &Store<Ctx>| memory.map(|m| m.data_size(store) as u64).unwrap_or(0);
 
@@ -708,7 +859,7 @@ fn run(
             if error.downcast_ref::<AllocationRefused>().is_some() || store.data().claim_refused {
                 return Outcome { kind: MEMORY_LIMIT, memory: memory_now, payload: Vec::new() };
             }
-            if refused_after_trap(store, &instance) {
+            if refused_after_trap(store, instance) {
                 return Outcome { kind: MEMORY_LIMIT, memory: memory_now, payload: Vec::new() };
             }
             let text = trap_text(&error);
@@ -770,6 +921,7 @@ fn serve(o: Options) {
     if let Err(error) = setup(&o) {
         fail(&format!("the engine could not be made: {error:?}"));
     }
+    KEEP.store(o.keep as u64, Ordering::Relaxed);
     *IO.lock().unwrap() = Some(Io {
         input: BufReader::with_capacity(1 << 16, io::stdin()),
         output: BufWriter::with_capacity(1 << 16, io::stdout()),
@@ -780,7 +932,7 @@ fn serve(o: Options) {
             Some(b'H') => hello(),
             Some(b'L') => load(&frame),
             Some(b'U') => unload(&frame),
-            Some(b'C') => call(&frame),
+            Some(b'C') => call(&frame, false),
             // A cancel that crossed its call's result.
             Some(b'X') => {}
             Some(tag) => violation(&format!("frame {:?} outside a call", tag as char)),
@@ -810,7 +962,7 @@ fn compile(input: &str, output: &str, o: Options) {
     let initialize = module.get_export("_initialize").is_some();
     let probe_limit = o.max_memory.min(64 * 1024 * 1024);
     let mut store = new_store(probe_limit, u64::MAX, 5_000);
-    let outcome = run(&mut store, &pre, initialize, "alternera_abi", 0, &[]);
+    let (outcome, _) = run(&mut store, &pre, initialize, "alternera_abi", 0, &[]);
     drop(store);
     if outcome.kind != OK {
         let text = String::from_utf8_lossy(&outcome.payload).into_owned();
@@ -870,6 +1022,6 @@ fn main() {
             compile(&args[2], &args[3], o);
         }
         Some("version") => println!("alternera_wasm_host protocol {PROTOCOL} wasmtime {WASMTIME} abi {ABI}"),
-        _ => fail("usage: alternera_wasm_host serve|compile IN OUT|version [--max-memory BYTES] [--instances N] [--keep-resident BYTES]"),
+        _ => fail("usage: alternera_wasm_host serve|compile IN OUT|version [--max-memory BYTES] [--instances N] [--keep-resident BYTES] [--keep N]"),
     }
 }

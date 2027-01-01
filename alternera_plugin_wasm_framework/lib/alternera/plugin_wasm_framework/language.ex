@@ -1278,11 +1278,23 @@ defmodule Alternera.PluginWasmFramework.Language do
         nested: Map.get(context, :call_depth, 0) > 0,
         # The guest's growth past a free floor is claimed against the
         # held-bytes budget, where the runtime sees it grow.
-        claim: true
+        claim: true,
+        keep_as: keep_as(opts, context)
       },
       Map.get(context, :runtime_limits) || %{}
     )
   end
+
+  # Whose instance a runtime may use again: the same tenant's, for the same
+  # step with the same script. A guest shows a later call nothing of an
+  # earlier one, but its memory still holds it. A call without a tenant
+  # shares none.
+  defp keep_as(opts, %{tenant_id: tenant_id} = context) when is_binary(tenant_id) do
+    step = {tenant_id, Map.get(context, :pipeline_id), Map.get(context, :step)}
+    :crypto.hash(:sha256, [:erlang.term_to_binary(step), opts.source])
+  end
+
+  defp keep_as(_opts, _context), do: nil
 
   defp frame(opts, context, view, body, mode) do
     Frame.request(opts.source, env(opts, context, view, body, mode))

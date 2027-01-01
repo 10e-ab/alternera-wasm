@@ -7,22 +7,26 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
 
   Node to host: `H` hello; `L` load (digest, pinned, the compiled file's
   path); `U` unload; `C` call (digest, flags, timeout ms, memory bytes,
-  free bytes, export, input); `R` a host call's answer (1 and the reply,
+  free bytes, export, label, input); `R` a host call's answer (1 and the reply,
   or 0: refused); `B` a body piece (1 and the bytes, or 0: no such body);
   `G` a growth answer (1 allowed, 0 refused); `X` cancel.
 
   Host to node: `h` hello (protocol, Wasmtime version, target); `l`
   loaded (0 and whether `_initialize` is exported, or 1 and why not);
   `c` a host call (op, arg); `b` a body read (which, offset, length);
-  `g` growth (the bytes wanted in all); `r` the result (outcome, the
-  memory's size, then the reply or a trap's text).
+  `g` growth (the bytes wanted in all); `r` the result (outcome, whether
+  the instance was a kept one, the memory's size, then the reply or a trap's text).
+
+  A call's label is 32 bytes, there when its flag is set: the host may keep
+  the instance for the next call with the same label.
 
   The host speaks only to answer, and inside a call to ask: whoever owns
   the port reads every frame there is.
   """
 
-  @version 1
+  @version 2
   @takes_input 1
+  @labelled 2
 
   @outcomes %{0 => :ok, 1 => :trap, 2 => :timeout, 3 => :memory_limit, 4 => :not_loaded}
 
@@ -48,7 +52,9 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
 
   @spec call(binary(), String.t(), iodata() | :none, map(), non_neg_integer()) :: iodata()
   def call(<<_::binary-size(32)>> = raw, export, input, limits, free) do
+    label = Map.get(limits, :keep_as)
     flags = if input == :none, do: 0, else: @takes_input
+    flags = if label, do: flags + @labelled, else: flags
     input = if input == :none, do: [], else: input
 
     [
@@ -58,6 +64,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
       <<limits.timeout_ms::little-32, limits.memory_bytes::little-64, free::little-64,
         byte_size(export)::little-16>>,
       export,
+      label || [],
       input
     ]
   end
@@ -83,7 +90,7 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
           {:host_call, String.t(), binary()}
           | {:body_read, :request | :response, non_neg_integer(), non_neg_integer()}
           | {:grow, non_neg_integer()}
-          | {:result, atom(), non_neg_integer(), binary()}
+          | {:result, atom(), boolean(), non_neg_integer(), binary()}
           | {:loaded, boolean()}
           | {:load_failed, String.t()}
           | {:unknown, binary()}
@@ -95,8 +102,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port.Protocol do
 
   def decode(<<"g", want::little-64>>), do: {:grow, want}
 
-  def decode(<<"r", kind, memory::little-64, payload::binary>>),
-    do: {:result, Map.get(@outcomes, kind, :trap), memory, payload}
+  def decode(<<"r", kind, reused, memory::little-64, payload::binary>>),
+    do: {:result, Map.get(@outcomes, kind, :trap), reused == 1, memory, payload}
 
   def decode(<<"l", 0, initialize>>), do: {:loaded, initialize == 1}
   def decode(<<"l", 1, reason::binary>>), do: {:load_failed, reason}

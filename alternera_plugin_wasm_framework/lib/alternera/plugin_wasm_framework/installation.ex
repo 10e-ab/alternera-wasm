@@ -70,6 +70,11 @@ defmodule Alternera.PluginWasmFramework.Installation do
       ),
       int("guest_free_mib", {0, 1_048_576}, "Free MiB a port process keeps for its guests."),
       int("keep_resident_bytes", {0, @max}, "Compiled module bytes a port process keeps loaded."),
+      int(
+        "kept_instances",
+        {0, 64},
+        "Instances a port process keeps between calls for its latest steps (default 4; 0 keeps none)."
+      ),
       int("compile_concurrency", {1, 1_024}, "Uploaded modules compiled at once."),
       int("compile_timeout_ms", {1, @max}, "Milliseconds a module's compile may take."),
       int(

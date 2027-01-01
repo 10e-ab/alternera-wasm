@@ -11,8 +11,7 @@ It builds on `alternera_plugin_sdk` and `alternera_plugin_editor` and calls
 nothing of the proxy.
 
 - `PluginWasmFramework.Runtime`, `Runtime.Wasmex`, `Runtime.Port`: the
-  runtime behaviour and its two implementations, a fresh instance per
-  call: pooled OS processes of the host program in
+  runtime behaviour and its two implementations: pooled OS processes of the host program in
   `native/alternera_wasm_host/` (Rust, Wasmtime; the default), which `mix
   alternera.wasm_host` builds into `priv/native/<target>/` and `mix
   alternera.wasm_host --fetch` downloads there from the package's release,

@@ -77,6 +77,28 @@ script well before. A recursion of Lua functions grows Lua's own stack
 on the heap instead, and ends as Lua's "stack overflow" or at the memory
 limit, whichever comes first.
 
+[[lua54-plugin-reuse]]
+==== Using an instance again
+
+`alternera_reset` puts the state back after a call, so the instance may
+serve the step's next one (<<wasm-framework-kept>>). `note_pristine`
+records every table a script can reach before the snapshot, from the
+globals, the strings' metatable and the JSON markers, with a copy of what
+each holds and its metatable. `l_restore` writes back what differs: a
+script's globals go, and a library function it replaced or removed
+returns. The kept script's `_ENV`, which it can assign, is the globals
+table again. It also empties what the glue and the prelude keep of a call (the
+encoded texts, the shapes, the views of `steps`). `math.random` is seeded
+in each call as before.
+
+It answers 0 while a table with a finalizer (`__gc`) is alive, which would
+run the script's code in a later call, and after a refused allocation,
+one the script caught included. Last it collects the garbage: only Lua's own
+allocations would do that in the next call, not the request's or a body's.
+Lua's own string buffers have finalizers too, but they are userdata, which
+no script can make, and do not count. The compiled script stays with the
+instance; a chunk's locals are made anew in each run.
+
 [[lua54-plugin-api]]
 ==== The script's API
 
