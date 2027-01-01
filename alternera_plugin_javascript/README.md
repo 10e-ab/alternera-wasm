@@ -8,7 +8,7 @@ fresh WebAssembly instance per call on `alternera_plugin_wasm_framework`.
   (`priv/javascript.wasm.sha256`), so nothing here needs a WebAssembly
   toolchain. `guest/build.sh` rebuilds it from `guest/javascript_guest.c`,
   `guest/prelude.js` (the script's API) and pinned QuickJS sources, with
-  wasi-sdk 34.0 and Wizer 10.0.0; any other version is refused.
+  wasi-sdk 34.0 and Wasmtime 51.0.2; any other version is refused.
 - `lib/`: the plugin, its editor (the framework's `StepEditor`) and the
   colouring it registers with the proxy's code editor.
 - `docs/`: the user guide page (`javascript.md`), the assistant's notes

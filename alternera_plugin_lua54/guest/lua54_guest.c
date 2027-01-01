@@ -5,9 +5,9 @@
  *
  * Every call runs in a fresh instance, so nothing one script leaves reaches
  * the next. The state, its libraries and the API prelude (prelude.lua) are
- * set up at the start of each run (`alt_setup`); the module is not
- * pre-initialised, since Wizer 10 refuses a module that uses WebAssembly's
- * exception handling, which Lua's errors are built on. A save's check
+ * set up once, in `alternera_preinit`, and the module's memory is
+ * snapshotted after it (`wasmtime wizer`), so a call starts from a ready state; only
+ * math.random's seed is set again per call (`alt_begin`). A save's check
  * compiles the source in a bare state, with no library and no prelude.
  *
  * The script is a Lua chunk, loaded under the name "=script" so Lua's own
@@ -540,12 +540,34 @@ static int number_text(lua_State *L, int idx, char *tmp, size_t size) {
 /* Writing a Lua value as JSON text: an array is a table marked as one whose
  * keys are all 1..n, or an unmarked one whose keys are exactly 1..n; an
  * object writes its recorded keys first, then the others in Luerl's
- * order. */
+ * order.
+ *
+ * `omit` is what json.encode's options leave out (OMIT_*). An entry is
+ * written first and taken back when it turns out to be one of those
+ * (`dropped`), so an object or array that only held such entries is empty
+ * by the time its own parent asks: the innermost goes first. `last` says
+ * what `walk` just wrote. The value itself is never left out. */
+enum { OMIT_NULL_KEYS = 1, OMIT_NULL_ELEMENTS = 2, OMIT_EMPTY = 4 };
+enum { WROTE_VALUE, WROTE_NULL, WROTE_EMPTY };
+
 typedef struct {
   lua_State *L;
   buf_t *b;
+  int omit;
+  int last;
   char err[256];
 } walk_t;
+
+/* Takes back what was written since `mark` when it is a null or an empty
+ * object or array that `omit` leaves out; whether it did. `nulls` is the
+ * flag for a null in this place, a key's value or an element. */
+static int dropped(walk_t *w, size_t mark, int nulls) {
+  int drop = w->last == WROTE_NULL    ? w->omit & nulls
+             : w->last == WROTE_EMPTY ? w->omit & OMIT_EMPTY
+                                      : 0;
+  if (drop) w->b->n = mark;
+  return drop != 0;
+}
 
 static int walk(walk_t *w, int idx, int depth);
 
@@ -578,6 +600,7 @@ static int walk_table(walk_t *w, int idx, int depth) {
   idx = lua_absindex(L, idx);
   if (is_reg(L, idx, K_NULL)) {
     buf_add(w->b, "null", 4);
+    w->last = WROTE_NULL;
     return 0;
   }
   if (is_reg(L, idx, K_OMIT)) {
@@ -611,25 +634,24 @@ static int walk_table(walk_t *w, int idx, int depth) {
   else if (kind == 1) array = 0;
   else array = count > 0 && all_index && max == count;
 
+  int first = 1;
   if (array) {
     buf_byte(w->b, '[');
     for (lua_Integer i = 1; i <= max; i++) {
-      if (i > 1) buf_byte(w->b, ',');
-      if (lua_rawgeti(L, idx, i) == LUA_TNIL) {
-        lua_pop(L, 1);
-        buf_add(w->b, "null", 4);
-        continue;
-      }
+      size_t mark = w->b->n;
+      if (!first) buf_byte(w->b, ',');
+      lua_rawgeti(L, idx, i); /* nil, a hole, is written as null */
       if (walk(w, -1, depth + 1)) return -1;
       lua_pop(L, 1);
+      if (!dropped(w, mark, OMIT_NULL_ELEMENTS)) first = 0;
     }
     buf_byte(w->b, ']');
+    w->last = first ? WROTE_EMPTY : WROTE_VALUE;
     return 0;
   }
 
   /* An object: its recorded keys that are still there, then the rest. */
   buf_byte(w->b, '{');
-  int first = 1;
   lua_Integer written = 0;
   int have_order = 0;
   if (lua_getmetatable(L, idx)) {
@@ -652,12 +674,13 @@ static int walk_table(walk_t *w, int idx, int depth) {
       lua_pushvalue(L, -2);
       lua_pushboolean(L, 1);
       lua_rawset(L, seen);
+      size_t mark = w->b->n;
       if (!first) buf_byte(w->b, ',');
-      first = 0;
       if (walk_key(w, -2)) return -1;
       buf_byte(w->b, ':');
       if (walk(w, -1, depth + 1)) return -1;
       lua_pop(L, 2);
+      if (!dropped(w, mark, OMIT_NULL_KEYS)) first = 0;
       written++;
     }
   }
@@ -669,25 +692,29 @@ static int walk_table(walk_t *w, int idx, int depth) {
       lua_rawgeti(L, keys, i);
       lua_pushvalue(L, -1);
       lua_rawget(L, idx);
+      size_t mark = w->b->n;
       if (!first) buf_byte(w->b, ',');
-      first = 0;
       if (walk_key(w, -2)) return -1;
       buf_byte(w->b, ':');
       if (walk(w, -1, depth + 1)) return -1;
       lua_pop(L, 2);
+      if (!dropped(w, mark, OMIT_NULL_KEYS)) first = 0;
     }
     lua_pop(L, 1);
   }
   lua_pop(L, 2);
   buf_byte(w->b, '}');
+  w->last = first ? WROTE_EMPTY : WROTE_VALUE;
   return 0;
 }
 
 static int walk(walk_t *w, int idx, int depth) {
   lua_State *L = w->L;
+  w->last = WROTE_VALUE;
   switch (lua_type(L, idx)) {
     case LUA_TNIL:
       buf_add(w->b, "null", 4);
+      w->last = WROTE_NULL;
       return 0;
     case LUA_TBOOLEAN:
       if (lua_toboolean(L, idx)) buf_add(w->b, "true", 4);
@@ -738,12 +765,13 @@ static int walk(walk_t *w, int idx, int depth) {
   }
 }
 
-/* The value at `idx` as JSON text, pushed; 0, or -1 with the reason pushed.
- * The text is built outside Lua's heap and copied in once. */
-static int to_json(lua_State *L, int idx) {
+/* The value at `idx` as JSON text without what `omit` (OMIT_*) leaves out,
+ * pushed; 0, or -1 with the reason pushed. The text is built outside Lua's
+ * heap and copied in once. */
+static int to_json(lua_State *L, int idx, int omit) {
   idx = lua_absindex(L, idx);
   buf_t b = {0};
-  walk_t w = {L, &b, {0}};
+  walk_t w = {.L = L, .b = &b, .omit = omit};
   int top = lua_gettop(L);
   int status = walk(&w, idx, 0);
   lua_settop(L, top);
@@ -1109,9 +1137,11 @@ static int l_encoded_kind(lua_State *L) {
   return 1;
 }
 
+/* __json_encode(value, omit): the text; `omit` is OMIT_* added up, 0 when
+ * left out. */
 static int l_json_encode(lua_State *L) {
   luaL_checkany(L, 1);
-  if (to_json(L, 1)) return script_raise(L, "json.encode: %s", lua_tostring(L, -1));
+  if (to_json(L, 1, (int)luaL_optinteger(L, 2, 0))) return script_raise(L, "json.encode: %s", lua_tostring(L, -1));
   note_encoded(L, -1);
   return 1;
 }
@@ -1212,7 +1242,7 @@ static int l_host(lua_State *L) {
   while (n > 1 && lua_isnil(L, n)) n--;
 
   buf_t b = {0};
-  walk_t w = {L, &b, {0}};
+  walk_t w = {.L = L, .b = &b};
   buf_byte(&b, '[');
   for (int i = 2; i <= n; i++) {
     if (i > 2) buf_byte(&b, ',');
@@ -1337,6 +1367,27 @@ static void push_iso(lua_State *L, int64_t us, int precision) {
   }
   snprintf(out + n, sizeof out - (size_t)n, "Z");
   lua_pushstring(L, out);
+}
+
+/* Lua's own clock reads: `time` (math's first seed when the library opens,
+ * sort's pivot) and `clock` (the pivot), in place of the C library's. `time`
+ * is 0 while the module is pre-initialised, so no build's time is in the
+ * snapshot and two builds give the same bytes; the C library's `clock`
+ * (wasi-emulated-process-clocks) reads the time when the module starts,
+ * which would be the build's. */
+static int alt_preinitialising = 0;
+
+time_t time(time_t *out) {
+  struct timespec ts = {0};
+  if (!alt_preinitialising) clock_gettime(CLOCK_REALTIME, &ts);
+  if (out) *out = ts.tv_sec;
+  return ts.tv_sec;
+}
+
+clock_t clock(void) {
+  struct timespec ts = {0};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (clock_t)(ts.tv_sec * CLOCKS_PER_SEC + ts.tv_nsec / (1000000000 / CLOCKS_PER_SEC));
 }
 
 static int64_t now_us(void) {
@@ -1641,7 +1692,7 @@ static void open_libs(lua_State *L) {
   lua_setglobal(L, "__markers");
 }
 
-/* The state, its libraries and the prelude, at the start of a run. */
+/* The state, its libraries and the prelude, before the snapshot. */
 static int setup(lua_State *L) {
   open_libs(L);
   if (luaL_loadbufferx(L, alt_prelude, sizeof(alt_prelude), "=prelude", "t") != LUA_OK)
@@ -1664,6 +1715,33 @@ static int alt_setup(void) {
   if (lua_pcall(L, 0, 0, 0) != LUA_OK) return -1;
   alt_L = L;
   return 0;
+}
+
+/* Clears the shadow stack below this frame: what setting up left there goes
+ * into the snapshot otherwise. The stack is first in memory (build.sh), so
+ * it runs from address 0 up to this frame. */
+static __attribute__((noinline)) void clear_stack(void) {
+  volatile char *here = (volatile char *)__builtin_frame_address(0);
+  for (volatile char *p = (volatile char *)16; p < here - 64; p++) *p = 0;
+}
+
+/* The pre-initialiser's function: the snapshot is taken after it returns. It holds
+ * no clock and no random value: math.random's state is set to a constant
+ * here and seeded from WASI's random source in each call (alt_begin). The
+ * full collection drops what compiling the prelude left behind, and makes
+ * Lua count its next collection from what is live. */
+ALTERNERA_EXPORT("alternera_preinit") void alternera_preinit(void) {
+  alt_preinitialising = 1;
+  if (alt_setup() != 0) __builtin_trap();
+  lua_State *L = alt_L;
+  push_reg(L, K_RANDOMSEED);
+  lua_pushinteger(L, 0);
+  lua_pushinteger(L, 0);
+  lua_call(L, 2, 0);
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  alt_preinitialising = 0;
+  clear_stack();
 }
 
 /* Per call: math.random from fresh entropy. */
@@ -1705,10 +1783,6 @@ static alternera_bytes field(lua_State *L, int idx) {
 }
 
 ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len) {
-  if (alt_setup() != 0) {
-    if (alternera_refused()) return alt_script_error("not enough memory", "");
-    return alt_script_error("the Lua state did not start", "");
-  }
   lua_State *L = alt_L;
   alt_begin();
 

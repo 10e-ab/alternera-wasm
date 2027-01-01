@@ -10,8 +10,8 @@
 -- The API is Script's (the built-in Lua step's), so a script moves over
 -- with few changes: req, res, vars, steps, input, context, err, outputs,
 -- json, obj, arr, map, merge, blank, omit_blank, store, tenant, pipeline,
--- fail, now, uuid, time.add and random. Not here yet: xml, os, random.seed
--- and json.encode's options (the plugin's guide lists them).
+-- fail, now, uuid, time.add and random. Not here yet: xml, os and
+-- random.seed (the plugin's guide lists them).
 --
 -- `run` answers the reply frame as six values: status, flags, a, b, c and
 -- outputs (alternera_guest.h).
@@ -69,6 +69,36 @@ local function first(op, ...)
   return value
 end
 
+-- What json.encode's `omit_nulls` and `omit_empty` leave out, as the flags
+-- the glue takes (OMIT_* there); the names and rules are Script's.
+local OMIT_NULLS = {none = 0, objects = 1, arrays = 2, all = 3}
+local OMIT_EMPTY = 4
+
+local function shown(v)
+  if type(v) == "string" then return '"' .. v .. '"' end
+  if type(v) == "table" then return "a table" end
+  return tostring(v)
+end
+
+local function omitted(options)
+  if options == nil then return 0 end
+  if type(options) ~= "table" then error("json.encode: options must be a table", 3) end
+  local nulls, empty = rawget(options, "omit_nulls"), rawget(options, "omit_empty")
+  local flags = 0
+  if nulls ~= nil then
+    flags = type(nulls) == "string" and rawget(OMIT_NULLS, nulls) or nil
+    if flags == nil then
+      error('json.encode: omit_nulls must be "none", "objects", "arrays" or "all", got ' .. shown(nulls), 3)
+    end
+  end
+  if empty == true then
+    flags = flags + OMIT_EMPTY
+  elseif empty ~= nil and empty ~= false then
+    error("json.encode: omit_empty must be true or false, got " .. shown(empty), 3)
+  end
+  return flags
+end
+
 json = {
   null = null,
   object = OBJECT,
@@ -80,10 +110,7 @@ json = {
     local n = select("#", ...)
     if n == 0 then error("json.encode: expects a value", 2) end
     local value, options = ...
-    if options ~= nil then
-      error("json.encode: options are not available in Lua 5.4 yet; encode the value as it is", 2)
-    end
-    return json_encode(value)
+    return json_encode(value, omitted(options))
   end,
 }
 

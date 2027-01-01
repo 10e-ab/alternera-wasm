@@ -36,15 +36,24 @@ WebAssembly's exception handling in its standard encoding
 -wasm-use-legacy-eh=false`, linked with `-lsetjmp`); the toolchain's
 default, the legacy encoding, is refused by the runtime.
 
-The module is not pre-initialised. Wizer 10.0.0, which snapshots the
-JavaScript module, refuses a module that uses exception handling
-("exceptions proposal not enabled"), so the state, its libraries and the
-prelude are set up at the start of each run (`alt_setup`, protected, so a
-refusal there is an error and not a panic). That costs most of a call:
-about 0.5 ms for a trivial script against JavaScript's 0.37 ms, measured
-on a loaded laptop. Precompiling the prelude to bytecode, or a
-pre-initialiser that accepts exception handling, would take most of it
-back; neither is done. A save's check (`alternera_check`) compiles the
+The module is pre-initialised: `alternera_preinit` sets up the state, its
+libraries and the prelude, collects what compiling the prelude left, clears
+the shadow stack, and the build writes the module with that memory. A call
+starts from it and only seeds `math.random` again (`alt_begin`). Parsing
+the prelude was most of a call's start-up: a trivial script took 321 µs
+inside the host without the snapshot, 246 µs of it parsing, and takes
+29 µs with it (Apple silicon).
+
+The snapshot is taken with `wasmtime wizer` of Wasmtime 51.0.2, the version
+the host program runs. The standalone Wizer 10.0.0 refuses the module, and
+its own Wasmtime 36 does not compile exception handling. The snapshot holds memory and globals only; no
+exception is in flight when it is taken, so exception handling adds
+nothing to it. The tool is given no WASI, so a set-up that reads a clock or a
+random source fails the build: Lua's `time` is the glue's, 0 while
+pre-initialising, and so is `clock`, since the C library's emulated one
+reads the time as the module starts.
+
+A save's check (`alternera_check`) compiles the
 source in a bare `lua_newstate`, with no library and no prelude, about
 0.15 ms. The parser's message quotes the script's own bytes (an
 unfinished string), so the glue writes it with each byte that is not
@@ -129,8 +138,15 @@ formats and error messages (`DateTime.to_iso8601`'s precision rules);
 start of each call. `random.int`, `random.string` and `random.pick` are
 the prelude's, on `math.random`.
 
-Not there yet: `os.date` and the other `os` functions, `random.seed`,
-`xml`, and the options of `json.encode`, which raise naming themselves.
+`json.encode`'s options become flags in the prelude (`omitted`), which the
+glue's writer takes: an entry is written first and taken back, the buffer
+cut to where it began, when it turns out to be a null or an empty object
+or array that the options leave out. A container's own entries are settled
+before its parent asks about it, so the innermost goes first, as in
+Script's `Script.Omit`, and nothing is built twice.
+
+Not there yet: `os.date` and the other `os` functions, `random.seed` and
+`xml`.
 `json.decode` builds every table at once; its `lazy` option is accepted
 and changes nothing.
 
@@ -155,4 +171,4 @@ numbers, errors, the store, time, identifiers and randomness. The proxy's
 `test/alternera/plugins/lua54_conformance_test.exs` runs every
 `ScriptConformance` case through the step: 254 of 288 pass, 3 differ on
 purpose (a memory limit is `memory_limit`) and 31 use what the step does
-not offer (records, `xml`, `os`, `random.seed`, `json.encode` options).
+not offer (records, `xml`, `os`, `random.seed`).

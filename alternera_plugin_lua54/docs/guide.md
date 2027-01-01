@@ -17,7 +17,7 @@ json.encode writes them as script does. pcall catches fail and store
 errors, as a table with type and message. There is no resources.*
 (no resource lookups), no req.json or res.json (decode the body with
 json.decode), no req.allowed_methods, no os (os.date, os.time),
-random.seed, xml, json.encode options, or record mode (each, stream).
+random.seed, xml, or record mode (each, stream).
 fail takes a type of a-z 0-9 _ - and a status of 100 to 599 or nil,
 else the step fails script_error. The framework's docs/languages.md sets
 this API beside JavaScript's, row by row.

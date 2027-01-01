@@ -6,19 +6,23 @@
 # toolchain; rerun this after changing the guest, the prelude or the header,
 # and commit the module with them.
 #
-#   WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos guest/build.sh
+#   WASI_SDK=/path/to/wasi-sdk-34.0-arm64-macos WASMTIME=/path/to/wasmtime guest/build.sh
 #
 # Pinned, and any other version is refused, so the same sources give the
 # same module:
 #
 #   wasi-sdk 34.0  https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-34
+#   Wasmtime 51.0.2  https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.2
+#                  its `wasmtime wizer` takes the snapshot; the version the
+#                  host program runs the modules with
 #   Lua 5.4.7      fetched by this script and checked against LUA_SHA256
 #                  below (LUA_TARBALL names a copy already on disk instead)
 #
-# The module is not pre-initialised: Wizer 10.0.0, which snapshots the
-# JavaScript module, refuses a module that uses WebAssembly's exception
-# handling, and Lua's errors need it. The state is set up at the start of
-# each call instead (docs/internals.adoc).
+# The module is pre-initialised: `wasmtime wizer` runs `alternera_preinit` (the state,
+# its libraries and the prelude) and writes the module with that memory, so
+# a call starts from a ready state (docs/internals.adoc). It is given no
+# WASI, so a set-up that read a clock or a random source would fail the
+# build rather than end up in the snapshot.
 #
 # Bumping a pinned source? Update priv/THIRD_PARTY_NOTICES.txt with it: it
 # names each version and carries its licence text.
@@ -28,6 +32,7 @@
 set -euo pipefail
 
 WANT_WASI_SDK="34.0"
+WANT_WASMTIME="51.0.2"
 LUA_VERSION="5.4.7"
 LUA_URL="https://www.lua.org/ftp/lua-${LUA_VERSION}.tar.gz"
 LUA_SHA256="9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30"
@@ -44,6 +49,16 @@ fi
 have="$(head -n 1 "$WASI_SDK/VERSION")"
 if [ "$have" != "$WANT_WASI_SDK" ]; then
   echo "wasi-sdk $WANT_WASI_SDK is required, $WASI_SDK is $have" >&2
+  exit 1
+fi
+
+if [ -z "${WASMTIME:-}" ] || [ ! -x "$WASMTIME" ]; then
+  echo "Set WASMTIME to the wasmtime $WANT_WASMTIME binary" >&2
+  exit 1
+fi
+have="$("$WASMTIME" --version | cut -d ' ' -f 2)"
+if [ "$have" != "$WANT_WASMTIME" ]; then
+  echo "wasmtime $WANT_WASMTIME is required, $WASMTIME is $have" >&2
   exit 1
 fi
 
@@ -97,7 +112,6 @@ ldflags=(
   -Wl,--stack-first
   -lsetjmp
   -lwasi-emulated-signal
-  -lwasi-emulated-process-clocks
 )
 # The core and the libraries the step opens: base, string, table, math and
 # utf8. No io, os, package, debug or coroutine.
@@ -107,10 +121,13 @@ for f in lapi lcode lctype ldebug ldo ldump lfunc lgc llex lmem lobject lopcodes
   sources+=("$lua/$f.c")
 done
 
-"$WASI_SDK/bin/clang" "${cflags[@]}" "${sources[@]}" "${ldflags[@]}" -Wl,--strip-all -o "$out"
+"$WASI_SDK/bin/clang" "${cflags[@]}" "${sources[@]}" "${ldflags[@]}" -Wl,--strip-all -o "$work/raw.wasm"
+snapshot=("$WASMTIME" wizer -S cli=n -W unknown-imports-trap=y --init-func alternera_preinit)
+"${snapshot[@]}" -o "$out" "$work/raw.wasm"
 
 if [ -n "${KEEP_UNSTRIPPED:-}" ]; then
-  "$WASI_SDK/bin/clang" "${cflags[@]}" "${sources[@]}" "${ldflags[@]}" -o "$KEEP_UNSTRIPPED"
+  "$WASI_SDK/bin/clang" "${cflags[@]}" "${sources[@]}" "${ldflags[@]}" -o "$work/named.wasm"
+  "${snapshot[@]}" -o "$KEEP_UNSTRIPPED" "$work/named.wasm"
 fi
 
 shasum -a 256 "$out" | sed "s|  .*|  lua54.wasm|" > "$out.sha256"
