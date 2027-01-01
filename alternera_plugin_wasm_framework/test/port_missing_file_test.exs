@@ -35,6 +35,9 @@ defmodule Alternera.PluginWasmFramework.PortMissingFileTest do
 
   setup do
     on_exit(fn ->
+      # The next module's tests may call the shipped module directly, which
+      # compiles nothing when its file is gone.
+      present(fn -> Modules.load(@wasm_path, Port) end)
       Pool.drain()
       Pool.warm()
     end)
