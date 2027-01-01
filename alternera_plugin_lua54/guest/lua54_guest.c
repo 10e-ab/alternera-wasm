@@ -5,9 +5,9 @@
  *
  * Every call runs in a fresh instance, so nothing one script leaves reaches
  * the next. The state, its libraries and the API prelude (prelude.lua) are
- * set up at the start of each run (`alt_setup`); the module is not
- * pre-initialised, since Wizer 10 refuses a module that uses WebAssembly's
- * exception handling, which Lua's errors are built on. A save's check
+ * set up once, in `alternera_preinit`, and the module's memory is
+ * snapshotted after it (Wizer), so a call starts from a ready state; only
+ * math.random's seed is set again per call (`alt_begin`). A save's check
  * compiles the source in a bare state, with no library and no prelude.
  *
  * The script is a Lua chunk, loaded under the name "=script" so Lua's own
@@ -1369,6 +1369,27 @@ static void push_iso(lua_State *L, int64_t us, int precision) {
   lua_pushstring(L, out);
 }
 
+/* Lua's own clock reads: `time` (math's first seed when the library opens,
+ * sort's pivot) and `clock` (the pivot), in place of the C library's. `time`
+ * is 0 while the module is pre-initialised, so no build's time is in the
+ * snapshot and two builds give the same bytes; the C library's `clock`
+ * (wasi-emulated-process-clocks) reads the time when the module starts,
+ * which would be the build's. */
+static int alt_preinitialising = 0;
+
+time_t time(time_t *out) {
+  struct timespec ts = {0};
+  if (!alt_preinitialising) clock_gettime(CLOCK_REALTIME, &ts);
+  if (out) *out = ts.tv_sec;
+  return ts.tv_sec;
+}
+
+clock_t clock(void) {
+  struct timespec ts = {0};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (clock_t)(ts.tv_sec * CLOCKS_PER_SEC + ts.tv_nsec / (1000000000 / CLOCKS_PER_SEC));
+}
+
 static int64_t now_us(void) {
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
@@ -1671,7 +1692,7 @@ static void open_libs(lua_State *L) {
   lua_setglobal(L, "__markers");
 }
 
-/* The state, its libraries and the prelude, at the start of a run. */
+/* The state, its libraries and the prelude, before the snapshot. */
 static int setup(lua_State *L) {
   open_libs(L);
   if (luaL_loadbufferx(L, alt_prelude, sizeof(alt_prelude), "=prelude", "t") != LUA_OK)
@@ -1694,6 +1715,33 @@ static int alt_setup(void) {
   if (lua_pcall(L, 0, 0, 0) != LUA_OK) return -1;
   alt_L = L;
   return 0;
+}
+
+/* Clears the shadow stack below this frame: what setting up left there goes
+ * into the snapshot otherwise. The stack is first in memory (build.sh), so
+ * it runs from address 0 up to this frame. */
+static __attribute__((noinline)) void clear_stack(void) {
+  volatile char *here = (volatile char *)__builtin_frame_address(0);
+  for (volatile char *p = (volatile char *)16; p < here - 64; p++) *p = 0;
+}
+
+/* Wizer's init function: the snapshot is taken after it returns. It holds
+ * no clock and no random value: math.random's state is set to a constant
+ * here and seeded from WASI's random source in each call (alt_begin). The
+ * full collection drops what compiling the prelude left behind, and makes
+ * Lua count its next collection from what is live. */
+ALTERNERA_EXPORT("alternera_preinit") void alternera_preinit(void) {
+  alt_preinitialising = 1;
+  if (alt_setup() != 0) __builtin_trap();
+  lua_State *L = alt_L;
+  push_reg(L, K_RANDOMSEED);
+  lua_pushinteger(L, 0);
+  lua_pushinteger(L, 0);
+  lua_call(L, 2, 0);
+  lua_settop(L, 0);
+  lua_gc(L, LUA_GCCOLLECT);
+  alt_preinitialising = 0;
+  clear_stack();
 }
 
 /* Per call: math.random from fresh entropy. */
@@ -1735,10 +1783,6 @@ static alternera_bytes field(lua_State *L, int idx) {
 }
 
 ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len) {
-  if (alt_setup() != 0) {
-    if (alternera_refused()) return alt_script_error("not enough memory", "");
-    return alt_script_error("the Lua state did not start", "");
-  }
   lua_State *L = alt_L;
   alt_begin();
 
