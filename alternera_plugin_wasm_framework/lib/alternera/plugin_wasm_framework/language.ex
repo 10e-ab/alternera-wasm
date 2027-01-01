@@ -8,7 +8,7 @@ defmodule Alternera.PluginWasmFramework.Language do
         %Language{
           plugin: __MODULE__,
           name: "JavaScript",
-          module_path: Application.app_dir(:alternera_plugin_javascript, "priv/javascript.wasm"),
+          module_path: module_path(),
           editor_mode: "javascript",
           starter: %{request: "return req.body", response: "return res.body"},
           editor: Alternera.Plugins.Javascript.Editor,
@@ -24,8 +24,10 @@ defmodule Alternera.PluginWasmFramework.Language do
       def editor, do: Alternera.Plugins.Javascript.Editor
 
   `language/0` builds the struct per call rather than holding it in a
-  module attribute, so `module_path` is the installation's path, not the
-  build machine's.
+  module attribute, so `module_path` is the installation's path
+  (`Application.app_dir/2`), not the build machine's. Every call of a step
+  builds it: keep the path in `:persistent_term` from its first use, since
+  `Application.app_dir/2` asks the node's one code server.
 
   The plugin declares `directional: true, stoppable: true, run_in_task:
   true, body_handles: true` and no `streams:`. One whose module ships with
@@ -554,11 +556,19 @@ defmodule Alternera.PluginWasmFramework.Language do
   (`UploadedModules`) checks its configuration this way.
   """
   @spec check_with(t(), Modules.t(), String.t()) :: :ok | {:error, [String.t()]}
-  def check_with(%__MODULE__{}, module, source) do
+  def check_with(%__MODULE__{} = lang, module, source) do
     limits = %{timeout_ms: @check_time_ms, memory_bytes: MemoryLimit.ceiling_mib() * 1_048_576}
 
     with {{:ok, json}, _stats, _state} <-
-           module.runtime.call(module.prepared, "alternera_check", source, limits, no_host()),
+           Modules.call(
+             module,
+             fn -> check_module(lang, module.digest) end,
+             "alternera_check",
+             source,
+             limits,
+             no_host(),
+             full_time: true
+           ),
          :ok <- Frame.decode_check(json) do
       :ok
     else
@@ -572,6 +582,19 @@ defmodule Alternera.PluginWasmFramework.Language do
         {:error, ["the source could not be checked: #{failure_text(other)}"]}
     end
   end
+
+  # The module of a check again, when its compiled form was gone.
+  defp check_module(%__MODULE__{step_module?: true} = lang, digest) do
+    plugin_id = lang.plugin.__plugin__().id
+
+    case UploadedModules.fetch(digest, fn -> any_bytes(plugin_id, digest) end) do
+      {:ok, entry} -> {:ok, entry.module}
+      :not_ready -> {:error, "it is still being compiled"}
+      {:error, message} -> {:error, message}
+    end
+  end
+
+  defp check_module(lang, _digest), do: load(lang)
 
   defp no_host, do: Runtime.no_host()
 
@@ -1063,6 +1086,9 @@ defmodule Alternera.PluginWasmFramework.Language do
       case Host.claim_held_bytes(IO.iodata_length(frame) + body_bytes, 1) do
         {:ok, claim} ->
           try do
+            # The module again, should its compiled form be gone, waited for
+            # within what is left of the step's time by then.
+            again = fn -> module_again(lang, opts, less_time(context, called_at)) end
             # After the waits for the body, a module compiled on a miss and
             # room in the budget: the guest gets what they left.
             context = less_time(context, called_at)
@@ -1076,7 +1102,7 @@ defmodule Alternera.PluginWasmFramework.Language do
 
             {{result, stats, state}, host_us} =
               try do
-                {module.runtime.call(module.prepared, "alternera_run", frame, limits, host),
+                {Modules.call(module, again, "alternera_run", frame, limits, host),
                  take_host_us()}
               after
                 # By the run's first state: a runtime that raised lost its last.
@@ -1163,6 +1189,14 @@ defmodule Alternera.PluginWasmFramework.Language do
 
       {:error, message} ->
         {:error, "the language module is not available (#{message})"}
+    end
+  end
+
+  # The run's module again, when its compiled form was gone.
+  defp module_again(lang, opts, context) do
+    case module(lang, opts, context) do
+      {:ok, module, _uses} -> {:ok, module}
+      not_available -> not_available
     end
   end
 
@@ -1446,6 +1480,9 @@ defmodule Alternera.PluginWasmFramework.Language do
 
   defp settle({:ok, reply}, lang, opts, context, state, run),
     do: decode_settle(reply, lang, opts, context, state, run)
+
+  # The module was gone and could not be had again within the step's time.
+  defp settle({:failure, failure}, _lang, _opts, _context, _state, _run), do: failure
 
   defp settle({:error, {:trap, message}}, lang, _opts, context, state, run) do
     text = message |> String.split("\n", parts: 2) |> hd() |> trap_text()

@@ -34,7 +34,8 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   leave out.
 
   A module a process has not loaded answers "not loaded" and is loaded
-  from its compiled file and called again, once. The host interrupts a
+  from its compiled file and called again, once. When that file is gone
+  (`available?/1`) the call answers `{:error, :module_gone}`. The host interrupts a
   guest at its deadline itself (an epoch ticker on a thread of its own) and
   answers a time-out; past the deadline the caller cancels a host call it
   cannot resume, and kills the OS process when no result came within the
@@ -107,12 +108,18 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
   def preload(%__MODULE__{} = module), do: Pool.preload(module)
 
   @doc """
-  Whether the module's compiled file is still there: a cleaner of the
-  temporary directory may remove it from under the node, and then
-  `Modules` and `UploadedModules` compile it again.
+  Whether the module's compiled file is still there, as far as the node
+  knows: a cleaner of the temporary directory may remove it from under the
+  node, and then `Modules` and `UploadedModules` compile it again.
+
+  Every call asks, so this does not look at the disk: under load a look
+  took about a tenth of the node's CPU time for a small call, and only a
+  process that has yet to load the module needs the file. A load that finds it gone notes
+  that (`Pool.note_gone/1`), from a call, which then runs again on the
+  module compiled anew (`Modules.call/7`), or as a process starts.
   """
   @spec available?(t()) :: boolean()
-  def available?(%__MODULE__{path: path}), do: File.regular?(path, [:raw])
+  def available?(%__MODULE__{path: path}), do: not Pool.gone?(path)
 
   @impl Runtime
   def discard(%__MODULE__{path: path}) do
@@ -311,8 +318,14 @@ defmodule Alternera.PluginWasmFramework.Runtime.Port do
         run(call, port, os_pid, :again)
 
       {:error, reason} ->
-        Logger.error("A WebAssembly host could not load #{module.digest}: #{shown(reason)}")
-        {{:error, {:trap, "the runtime could not load the module"}}, no_stats(), call}
+        if File.regular?(module.path, [:raw]) do
+          Logger.error("A WebAssembly host could not load #{module.digest}: #{shown(reason)}")
+          {{:error, {:trap, "the runtime could not load the module"}}, no_stats(), call}
+        else
+          Logger.warning("The compiled file of module #{module.digest} is gone")
+          Pool.note_gone(module.path)
+          {{:error, :module_gone}, no_stats(), call}
+        end
 
       {:no_answer, reason} ->
         # The host may still answer; that late frame would reach the

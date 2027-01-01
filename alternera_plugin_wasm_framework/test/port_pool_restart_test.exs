@@ -67,4 +67,22 @@ defmodule Alternera.PluginWasmFramework.PortPoolRestartTest do
     Process.exit(dies, :kill)
     eventually(fn -> Port.info(dies_port) == nil end)
   end
+
+  test "a process granted as the pool went, not yet taken over, is closed" do
+    ref = make_ref()
+    deadline = System.monotonic_time(:millisecond) + 10_000
+    GenServer.cast(Pool, {:checkout, ref, self(), nil, nil})
+    assert_receive {^ref, {:ok, lease}}, 10_000
+    # Through the supervisor: it gives up at its fourth crash in five
+    # seconds, and other tests crash its children too.
+    supervisor = Alternera.PluginWasmFramework.Application
+    :ok = Supervisor.terminate_child(supervisor, Pool)
+    {:ok, _pool} = Supervisor.restart_child(supervisor, Pool)
+
+    eventually(fn -> Port.info(lease.port) == nil end)
+    # The caller's connect fails then, and it asks the new pool.
+    assert {:ok, other} = Pool.checkout(deadline)
+    assert Pool.checkin(other) == :ok
+    assert Port.info(other.port) != nil
+  end
 end

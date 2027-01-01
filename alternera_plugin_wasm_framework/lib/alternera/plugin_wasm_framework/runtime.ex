@@ -37,6 +37,10 @@ defmodule Alternera.PluginWasmFramework.Runtime do
     * `:timeout`: the call ran past `timeout_ms` and was interrupted;
     * `:memory_limit`: the guest could not even start or take its input
       within `memory_bytes`;
+    * `{:error, :module_gone}`: the runtime no longer holds what
+      `prepare/1` made (`Runtime.Port`'s compiled file, removed from under
+      the node), and the guest did not start: the module must be prepared
+      again. `Modules.call/7` does, so a step never sees it;
     * `{:error, {:claim_refused, kind, message}}`: the call asked to have
       its guest's growth claimed (`claim: true` in its limits) and the
       application's held-bytes budget refused a claim
@@ -109,6 +113,7 @@ defmodule Alternera.PluginWasmFramework.Runtime do
           {:ok, binary()}
           | {:error, {:trap, String.t()}}
           | {:error, {:claim_refused, :busy | :size, String.t()}}
+          | {:error, :module_gone}
           | :timeout
           | :memory_limit
 

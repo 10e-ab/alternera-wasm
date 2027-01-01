@@ -45,7 +45,20 @@ defmodule Alternera.Plugins.Lua54 do
 
   @doc "Where the built module is, in this installation."
   @spec module_path() :: Path.t()
-  def module_path, do: Application.app_dir(:alternera_plugin_lua54, "priv/lua54.wasm")
+  def module_path do
+    # Kept from the first call on: every call of a step needs the path, and
+    # `Application.app_dir/2` asks the code server, one process that all
+    # calls on the node would queue at.
+    case :persistent_term.get({__MODULE__, :module_path}, nil) do
+      nil ->
+        path = Application.app_dir(:alternera_plugin_lua54, "priv/lua54.wasm")
+        :persistent_term.put({__MODULE__, :module_path}, path)
+        path
+
+      path ->
+        path
+    end
+  end
 
   @doc """
   The language this plugin runs. Built per call rather than held in a
