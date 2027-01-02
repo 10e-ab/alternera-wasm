@@ -34,8 +34,8 @@ defmodule AlterneraPluginLua54.MixProject do
 
   defp deps do
     [
-      # 0.10.7: `inline:`.
-      sdk(:alternera_plugin_sdk, "~> 0.10.7"),
+      # 0.10.7: `inline:`. 0.10.8: `JsonPathSeek`, `JsonOmit`.
+      sdk(:alternera_plugin_sdk, "~> 0.10.8"),
       sdk(:alternera_plugin_editor, "~> 0.10.0"),
       # The WebAssembly runtime, the step and its editor this plugin runs.
       sibling(:alternera_plugin_wasm_framework),

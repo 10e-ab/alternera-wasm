@@ -40,7 +40,7 @@ defmodule AlterneraPluginWasmFramework.MixProject do
 
   defp deps do
     [
-      sdk(:alternera_plugin_sdk, "~> 0.10.2"),
+      sdk(:alternera_plugin_sdk, "~> 0.10.8"),
       sdk(:alternera_plugin_editor, "~> 0.10.0"),
       # The WebAssembly runtime binding (`PluginWasmFramework.Runtime.Wasmex`),
       # a precompiled NIF. Pinned: 0.16 and later are not taken without
