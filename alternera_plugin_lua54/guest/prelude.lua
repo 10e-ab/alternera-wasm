@@ -2,7 +2,7 @@
 -- libraries open (`alt_setup`: the module is not pre-initialised, so
 -- nothing is kept from one call to the next). The C glue (lua54_guest.c)
 -- gives it its natives as `__` globals, which it takes and removes, and it
--- returns the glue's entry points: `run` and `failure`. Everything the API needs is held in
+-- returns the glue's entry points: `run`, `records` and `failure`. Everything the API needs is held in
 -- locals here, so a script that replaces `json.encode`, `pairs` or
 -- `string.match` changes only its own results, never what the step
 -- answers.
@@ -20,8 +20,10 @@ local host, body_read, refused = __host, __body, __refused
 local json_decode, json_encode, encoded_kind = __json_decode, __json_encode, __encoded_kind
 local keys_of, set_shape, msgh = __keys, __shape, __msgh
 local native_now, native_uuid, native_time_add = __now, __uuid, __time_add
+local setup_done, batch = __setup_done, __batch
 local markers = __markers
 __host, __body, __refused, __json_decode, __json_encode, __encoded_kind = nil, nil, nil, nil, nil, nil
+__setup_done, __batch = nil, nil
 __keys, __shape, __msgh, __now, __uuid, __time_add, __markers = nil, nil, nil, nil, nil, nil, nil
 
 local null, omit, OBJECT, ARRAY, TYPED = markers.null, markers.omit, markers.object, markers.array, markers.typed
@@ -80,21 +82,21 @@ local function shown(v)
   return tostring(v)
 end
 
-local function omitted(options)
+local function omitted(options, name)
   if options == nil then return 0 end
-  if type(options) ~= "table" then error("json.encode: options must be a table", 3) end
+  if type(options) ~= "table" then error(name .. ": options must be a table", 3) end
   local nulls, empty = rawget(options, "omit_nulls"), rawget(options, "omit_empty")
   local flags = 0
   if nulls ~= nil then
     flags = type(nulls) == "string" and rawget(OMIT_NULLS, nulls) or nil
     if flags == nil then
-      error('json.encode: omit_nulls must be "none", "objects", "arrays" or "all", got ' .. shown(nulls), 3)
+      error(name .. ': omit_nulls must be "none", "objects", "arrays" or "all", got ' .. shown(nulls), 3)
     end
   end
   if empty == true then
     flags = flags + OMIT_EMPTY
   elseif empty ~= nil and empty ~= false then
-    error("json.encode: omit_empty must be true or false, got " .. shown(empty), 3)
+    error(name .. ": omit_empty must be true or false, got " .. shown(empty), 3)
   end
   return flags
 end
@@ -110,7 +112,7 @@ json = {
     local n = select("#", ...)
     if n == 0 then error("json.encode: expects a value", 2) end
     local value, options = ...
-    return json_encode(value, omitted(options))
+    return json_encode(value, omitted(options, "json.encode"))
   end,
 }
 
@@ -355,6 +357,15 @@ end
 
 local REQUEST, RESPONSE = 0, 1
 local own_side, own_message, own_read
+local streaming -- a Stream script's batch: its own body is never there whole
+local stream_omits -- what its stream line leaves out, as OMIT_* flags
+
+-- The stream line. The step read `from` and `as` from the script's text
+-- before the body arrived; what it says to leave out is used here.
+stream = function(options)
+  if not streaming then error("stream { ... } is for a step in Stream mode", 2) end
+  stream_omits = omitted(options, "stream")
+end
 
 -- A message from the env: its body read from the host the first time the
 -- script reads it (`body_size` null when the step holds none), so a
@@ -365,8 +376,19 @@ local function message(m, which)
   rawset(m, "body_size", nil)
   if rawequal(rawget(m, "content_type"), null) then rawset(m, "content_type", nil) end
   if rawequal(rawget(m, "status"), null) then rawset(m, "status", nil) end
-  if size == nil or rawequal(size, null) then return m end
   local shape = raw_getmetatable(m)
+  if streaming and which == own_side then
+    local name = which == RESPONSE and "res" or "req"
+    return setmetatable(m, {
+      __name = "json.object",
+      __keys = shape and rawget(shape, "__keys") or {},
+      __index = function(_, k)
+        if k ~= "body" then return nil end
+        error(name .. ".body is not available in Stream mode: read the parts in head, each and tail, or switch to Full body", 2)
+      end,
+    })
+  end
+  if size == nil or rawequal(size, null) then return m end
   setmetatable(m, {
     __name = "json.object",
     __keys = shape and rawget(shape, "__keys") or {},
@@ -427,7 +449,7 @@ end
 
 -- The reply -----------------------------------------------------------------
 
-local RETURNED, NOTHING, FAILED, SCRIPT_ERROR, INVALID_RESULT, HOST_ERROR = 0, 1, 2, 3, 5, 6
+local RETURNED, NOTHING, FAILED, SCRIPT_ERROR, INVALID_RESULT, HOST_ERROR, BATCH = 0, 1, 2, 3, 5, 6, 7
 local VALUE_JSON, HAS_CONTENT_TYPE = 1, 2
 
 local function kind(v)
@@ -528,6 +550,47 @@ local function settle(mode, ok, ...)
   return finish(mode, select("#", ...), ...)
 end
 
+-- A Stream script's batch --------------------------------------------------
+
+local HEAD, EACH, TAIL_ALONE = 0, 1, 3
+
+-- What `head` or `tail` returned as JSON, "" for nil; or nil and why not.
+local function part_json(name, value)
+  if value == nil then return "" end
+  local ok, json = pcall(json_encode, value)
+  if not ok then return nil, name .. " returned what JSON cannot hold: " .. tostring(json) end
+  return json
+end
+
+-- The setup, the script's top level and then `head`, runs in every batch:
+-- what it reads from outside comes from the setup log after the first, so
+-- it ends in the same state each time (alternera_records.h). Then the
+-- phase's own work. The output, or nil and why a result cannot be written.
+local function run_batch(chunk, phase, h_json, t_json, stats_json)
+  chunk()
+  local each, head, tail = rawget(_G, "each"), rawget(_G, "head"), rawget(_G, "tail")
+  if type(each) ~= "function" then return nil, "the script defines no function each" end
+  local sent
+  if h_json ~= "" and phase ~= TAIL_ALONE and type(head) == "function" then sent = head(json_decode(h_json)) end
+  setup_done()
+  if phase == HEAD then return part_json("head", sent) end
+  if phase == EACH then
+    local why = batch(each, stream_omits or 0)
+    if why ~= nil then return nil, "each returned what JSON cannot hold: " .. why end
+    return ""
+  end
+  if type(tail) ~= "function" then return "" end
+  local before
+  if h_json ~= "" then before = json_decode(h_json) end
+  return part_json("tail", tail(json_decode(t_json), json_decode(stats_json), before))
+end
+
+local function batch_settle(ok, out, why)
+  if not ok then return failure(out) end
+  if out == nil then return invalid(why) end
+  return BATCH, 0, out, "", "", ""
+end
+
 return {
   -- chunk: the script compiled; env_json: the request frame's env.
   run = function(chunk, env_json)
@@ -536,9 +599,17 @@ return {
     return settle(env.mode, xpcall(chunk, msgh))
   end,
   failure = failure,
+  -- One batch of a Stream script: phase, the keys before and after the
+  -- array as JSON ("" for none), and the counts for `tail`.
+  records = function(chunk, env_json, phase, h_json, t_json, stats_json)
+    streaming, stream_omits = true, nil
+    install(json_decode(env_json))
+    return batch_settle(xpcall(run_batch, msgh, chunk, phase, h_json, t_json, stats_json))
+  end,
   -- Lets go of the last call's values.
   forget = function()
     shown_by, view_of = {}, {}
     own_message, own_read, own_side = nil, nil, nil
+    streaming, stream_omits = nil, nil
   end,
 }

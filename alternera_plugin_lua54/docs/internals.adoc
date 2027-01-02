@@ -166,7 +166,33 @@ glue's writer takes: an entry is written first and taken back, the buffer
 cut to where it began, when it turns out to be a null or an empty object
 or array that the options leave out. A container's own entries are settled
 before its parent asks about it, so the innermost goes first, as in
-Script's `Script.Omit`, and nothing is built twice.
+Script's (the SDK's `Plugin.JsonOmit`), and nothing is built twice.
+
+[[lua54-plugin-stream]]
+==== Stream mode
+
+The step has the framework's Stream mode (<<wasm-framework-stream>>):
+`streams: true`, `stream_hold/1` and the language's `stream:`, whose reader
+is `Lua54.Source.read/1`. It scans the source's tokens, past comments and
+strings, counting blocks and brackets, for the top-level `each`, `head`
+and `tail` with their parameters, the `stream` line's literal values, and
+the names `req.body`, `res.body` and `pipeline`. It is no parser and does
+not run anything: a script that hides one of these from it (`_ENV.each =
+...`) is refused on save as having no `each`, and one that reaches for the
+body another way is stopped when it runs.
+
+`alternera_records` is the glue's `run_batch`. It starts the setup, so that
+`getentropy` and the clock (`entropy`, `now_us`) and every host call go
+through the setup log, seeds `math.random` and calls the prelude's
+`records`, which installs the env, runs the chunk and `head`, and calls
+`__setup_done`. That ends the log and seeds `math.random` afresh, or stops
+the script when the log is too large or was not followed. Then `__batch`
+loops over the text in C: an element is found, decoded, given to `each`
+and written straight into the batch's output, so no Lua string of the
+batch is ever made. What `each` returned is written with the omit flags
+the script's own `stream` call set, and an element they leave out counts
+as left out. `own.body` of the step's side raises: its `__index` says to
+read the parts.
 
 Not there yet: `os.date` and the other `os` functions, `random.seed` and
 `xml`.
@@ -190,7 +216,9 @@ proxy's `/assets/js/lua_format_worker.js`, told to parse Lua 5.4
 The package's `test/` runs the SDK's plugin contract, the framework's
 language contract (every scenario, none skipped) and `lua54_api_test.exs`,
 the API as cases: results, bodies, JSON and `pairs`, the language's own
-numbers, errors, the store, time, identifiers and randomness. The proxy's
+numbers, errors, the store, time, identifiers and randomness.
+`lua54_source_test.exs` has the reader and `lua54_stream_test.exs` the
+Stream mode: every body in pieces of 1, 7 and 4,096 bytes and whole. The proxy's
 `test/alternera/plugins/lua54_conformance_test.exs` runs every
 `ScriptConformance` case through the step: 254 of 288 pass, 3 differ on
 purpose (a memory limit is `memory_limit`) and 31 use what the step does

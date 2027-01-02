@@ -39,15 +39,25 @@
  *                      read) or grow (8 MiB); every other command's
  *                      instance goes
  *
+ * alternera_records, a batch of a streamed array, knows three sources,
+ * each of which makes the host call "log" in its setup:
+ *
+ *   each ...           answers every element as it came, the keys before the
+ *                      array as head's and "stats" with the counts as tail's
+ *   eachspin ...       runs forever at the first element
+ *   eachtrap ...       traps at the first element
+ *
  * alternera_check reports a line that starts with "!" as a syntax error.
  */
 #define ALTERNERA_GUEST_IMPLEMENTATION
 #include "../../c_src/alternera_guest.h"
+#include "../../c_src/alternera_records.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 static int global_set = 0;
+static volatile unsigned ticks = 0;
 static char keep_what = 0; /* the first letter of keep's WHAT */
 static const char *reset_came_to = "none";
 
@@ -254,6 +264,49 @@ ALTERNERA_EXPORT("alternera_reset") int32_t alternera_reset(void) {
   }
   reset_came_to = done ? "done" : "refused";
   return 1;
+}
+
+ALTERNERA_EXPORT("alternera_records") int64_t alternera_records(int32_t ptr, int32_t len) {
+  alternera_records_request request;
+  alternera_bytes rest, answer, type, message;
+  if (alternera_parse_records((const char *)(uintptr_t)ptr, (size_t)len, &request)) return 0;
+  int spins = starts(request.source, "eachspin", &rest);
+  int traps = starts(request.source, "eachtrap", &rest);
+
+  alternera_setup_begin(&request);
+  int status = alternera_setup_host("log", 3, "[\"setup\"]", 9, &answer, &type, &message);
+  int ended = alternera_setup_end();
+  if (status != ALTERNERA_HOST_OK || ended)
+    return alternera_reply(ALTERNERA_SCRIPT_ERROR, 0, alternera_str("the setup failed"),
+                           alternera_none, alternera_none, alternera_none);
+
+  if (request.phase == ALTERNERA_PHASE_HEAD)
+    return alternera_batch_reply(0, request.head, 0, 0, 0);
+  if (request.phase == ALTERNERA_PHASE_TAIL)
+    return alternera_batch_reply(0, request.stats, 0, 0, 0);
+
+  const char *at = request.text.ptr, *end = at + request.text.len;
+  char *out = alternera_mem_alloc(request.text.len + 1);
+  size_t n = 0;
+  uint32_t records = 0;
+  int started = request.started, closed = 0, flags = 0;
+  for (;;) {
+    alternera_bytes element;
+    int got = alternera_next_element(&at, end, started, &element, &closed);
+    if (got == ALTERNERA_BAD_ARRAY) flags |= ALTERNERA_NOT_AN_ARRAY;
+    if (got != ALTERNERA_ELEMENT) break;
+    while (spins) ticks++;
+    if (traps) __builtin_trap();
+    started = 1;
+    if (n) out[n++] = ',';
+    memcpy(out + n, element.ptr, element.len);
+    n += element.len;
+    records++;
+    if (closed) break;
+  }
+  if (closed) flags |= ALTERNERA_ARRAY_CLOSED;
+  alternera_bytes output = {out, n};
+  return alternera_batch_reply(flags, output, (size_t)(at - request.text.ptr), records, 0);
 }
 
 ALTERNERA_EXPORT("alternera_check") int64_t alternera_check(int32_t ptr, int32_t len) {

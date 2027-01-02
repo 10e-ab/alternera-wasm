@@ -13,6 +13,9 @@ defmodule Alternera.PluginWasmFramework.LanguageClaimsTest do
 
   alias Alternera.Plugin.Test, as: PluginTest
   alias Alternera.PluginWasmFramework.ClaimingHost
+  alias Alternera.PluginWasmFramework.Language
+  alias Alternera.PluginWasmFramework.RecordFilter
+  alias Alternera.PluginWasmFramework.StreamReader
   alias Alternera.PluginWasmFramework.TestLanguage
 
   setup do
@@ -71,6 +74,46 @@ defmodule Alternera.PluginWasmFramework.LanguageClaimsTest do
     end)
 
     assert ClaimingHost.held() == 0
+  end
+
+  test "a stream claims each batch while it runs and holds nothing between two" do
+    ClaimingHost.set_budget(1_024 * 1_048_576)
+    state = stream_filter()
+    {:ok, _out, state} = RecordFilter.chunk("[1,", state)
+    assert ClaimingHost.held() == 0
+    assert [first] = ClaimingHost.claims()
+    {:ok, _out, state} = RecordFilter.chunk("2,", state)
+    assert [^first, second] = ClaimingHost.claims()
+    assert first < 200 and second < 200
+    # A stream that ends early has nothing to give back.
+    assert function_exported?(RecordFilter, :abort, 2) == false
+    assert ClaimingHost.held() == 0
+    assert state.records == 2
+  end
+
+  test "a batch the budget has no room for fails the stream" do
+    ClaimingHost.set_budget(10)
+
+    capture_log(fn ->
+      assert {:error, _type, message} = RecordFilter.chunk("[1]", stream_filter())
+      assert message =~ "no room"
+    end)
+  end
+
+  defp stream_filter do
+    starter = %{request: "each $", response: "each $"}
+    lang = %{TestLanguage.language() | stream: %{reader: &StreamReader.read/1, starter: starter}}
+
+    {:ok, opts, []} =
+      Language.load_step(lang, %{
+        "direction" => "request",
+        "source" => "each $",
+        "mode" => "stream"
+      })
+
+    context = PluginTest.context(%{phase: :request_body, side: :request, tenant_id: "claims"})
+    {:ok, state} = RecordFilter.new(lang, opts, context, "{}")
+    state
   end
 
   test "what a claim waited comes out of the guest's time" do

@@ -39,9 +39,14 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
       `step_module?: true`: see "A module uploaded into the step" below.
     * **Configuration** (`Plugin.Editor.section_toggle/1`, `<prefix>-code`),
       holding the rest.
-    * **Body** (`<prefix>-reads-body`): Full body or Head only, the
-      `reads_body` setting (`set_reads_body`), with a note under it on
-      what each holds. Absent means Full body, so only `false` is stored.
+    * **Body** (`<prefix>-mode`, `set_mode`): Full body or Head only, the
+      `reads_body` setting, with a note under it on what each holds.
+      Absent means Full body, so only `false` is stored. A language with a
+      Stream mode has **Stream** between the two, the `mode` setting. A source that does not fit the
+      mode picked is replaced by that mode's starter, asked first when it
+      is the user's own; a Stream step's To list is grey, since a stream
+      writes the body it streams, and how the body goes through the
+      script's functions stands under the source (`<prefix>-records`).
     * **Memory limit** (`<prefix>-memory-mode`): Flat or Body ×
       (`set_memory_mode`), and its number beside it, MiB under Flat
       (`<prefix>-memory-mib`), a multiple of the body under Body ×
@@ -163,6 +168,7 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
   alias Alternera.Plugin.SettingError
   alias Alternera.PluginWasmFramework.Language
   alias Alternera.PluginWasmFramework.MemoryLimit
+  alias Alternera.PluginWasmFramework.StreamScript
   alias Alternera.PluginWasmFramework.Upload
   alias Alternera.PluginWasmFramework.UploadedModules
   alias Alternera.PluginWasmFramework.Uses
@@ -414,9 +420,35 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
 
   # Full body or Head only. Head only takes Body × with it: a step that
   # holds no body has nothing to multiply.
-  def handle_event(%Language{} = lang, "set_reads_body", %{"reads_body" => value}, socket)
-      when value in ["true", "false"] do
-    put_settings(socket, lang, put_reads_body(settings(socket.assigns.settings), value == "true"))
+  def handle_event(%Language{stream: nil} = lang, "set_mode", %{"mode" => mode}, socket)
+      when mode in ["full_body", "head_only"] do
+    put_settings(
+      socket,
+      lang,
+      put_reads_body(settings(socket.assigns.settings), mode == "full_body")
+    )
+  end
+
+  # Full body, Stream or Head only. A source that fits the mode stays; one
+  # that does not is replaced by the mode's starter: the button asked first
+  # when it was the user's own. A stream writes the body it streams, so its
+  # To list goes back to that.
+  def handle_event(%Language{stream: %{}} = lang, "set_mode", %{"mode" => mode}, socket)
+      when mode in ["full_body", "stream", "head_only"] do
+    settings =
+      settings(socket.assigns.settings)
+      |> put_reads_body(mode != "head_only")
+      |> Map.put("mode", if(mode == "stream", do: "stream", else: "full_body"))
+
+    settings = if mode == "stream", do: Map.drop(settings, ["target", "targets"]), else: settings
+
+    if fits?(lang, settings["source"], mode) do
+      put_settings(socket, lang, settings)
+    else
+      settings = Map.put(settings, "source", starter(lang, settings["direction"], mode))
+      {:noreply, socket} = put_settings(socket, lang, settings)
+      {:noreply, start_compile(lang, socket)}
+    end
   end
 
   def handle_event(%Language{} = lang, "set_memory_mode", %{"mode" => mode}, socket)
@@ -917,7 +949,7 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
   @doc """
   The settings the editor keeps and sends: string keys, the framework's
   keys only (`direction`, `source`, `target` or `targets`, `reads_body`,
-  `memory_limit`, and a step module's `module` and `bindings`), the
+  `mode`, `memory_limit`, and a step module's `module` and `bindings`), the
   direction as given.
   """
   @spec settings(term()) :: map()
@@ -930,7 +962,10 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
     }
 
     base =
-      Map.merge(base, Map.take(settings, ["reads_body", "memory_limit", "module", "bindings"]))
+      Map.merge(
+        base,
+        Map.take(settings, ["reads_body", "mode", "memory_limit", "module", "bindings"])
+      )
 
     case settings do
       %{"targets" => rows} when is_list(rows) -> Map.put(base, "targets", rows)
@@ -1013,6 +1048,124 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
   end
 
   defp reads_body?(settings), do: settings["reads_body"] != false
+
+  # The picker's choice, from the two settings behind it.
+  defp mode_of(lang, settings) do
+    cond do
+      not reads_body?(settings) ->
+        "head_only"
+
+      StreamScript.mode(Language.reader(lang), settings["mode"], settings["source"]) == :stream ->
+        "stream"
+
+      true ->
+        "full_body"
+    end
+  end
+
+  # Whether a source fits a mode: a blank one fits any.
+  defp fits?(lang, source, mode) do
+    String.trim(source) == "" or
+      StreamScript.each?(Language.reader(lang), source) == (mode == "stream")
+  end
+
+  defp starter(lang, direction, "stream"), do: lang.stream.starter[side_atom(direction)]
+  defp starter(lang, direction, _mode), do: lang.starter[side_atom(direction)]
+
+  defp side_atom("response"), do: :response
+  defp side_atom(_request), do: :request
+
+  # Switching to `mode` replaces a source that does not fit it; asked first
+  # when the source is the user's own.
+  defp mode_confirm(lang, direction, source, mode) do
+    starters = [lang.starter[side_atom(direction)], lang.stream.starter[side_atom(direction)]]
+
+    if not fits?(lang, source, mode) and source not in starters,
+      do: "Switching to #{mode_label(mode)} replaces your script with a generated one. Continue?"
+  end
+
+  defp modes(%Language{stream: nil}), do: [{"full_body", "Full body"}, {"head_only", "Head only"}]
+
+  defp modes(_lang),
+    do: [{"full_body", "Full body"}, {"stream", "Stream"}, {"head_only", "Head only"}]
+
+  defp mode_label("stream"), do: "Stream"
+  defp mode_label("full_body"), do: "Full body"
+  defp mode_label("head_only"), do: "Head only"
+
+  # A Stream script's parts of the body, in order, each with the function
+  # that gets it (nil: those keys are left out); nil for a script that
+  # cannot be one, whose check says why.
+  defp flow(lang, settings) do
+    with {:ok, script} <-
+           StreamScript.read(
+             Language.reader(lang),
+             settings["source"],
+             side_atom(settings["direction"])
+           ),
+         do: flow_rows(script),
+         else: ({:error, _message} -> nil)
+  end
+
+  defp flow_rows(%{path: []}) do
+    [
+      %{
+        id: "each",
+        part: "Each element of the body's JSON array",
+        function: "each()",
+        drop?: false,
+        without: nil
+      }
+    ]
+  end
+
+  defp flow_rows(%{path: keys, as: as, hooks: hooks}) do
+    path = "$." <> Enum.join(keys, ".")
+    alone? = as == :root
+    sent = if alone?, do: "sent alone", else: "sent as #{as || List.last(keys)}"
+
+    [
+      %{
+        id: "head",
+        part: "The keys before #{path}",
+        function: "head" in hooks && "head()",
+        drop?: alone?,
+        without: "left out (no head)"
+      },
+      %{
+        id: "each",
+        part: "Each element of #{path}, #{sent}",
+        function: "each()",
+        drop?: false,
+        without: nil
+      },
+      %{
+        id: "tail",
+        part: "The keys after #{path}",
+        function: "tail" in hooks && "tail()",
+        drop?: alone?,
+        without: "left out (no tail)"
+      }
+    ]
+  end
+
+  # The `stream` line's array, when the step's exchange has JSON on this
+  # side and no array at that path, so a typo shows before it meets traffic.
+  # Only for a step that sees the body as recorded (no body step before it).
+  defp missing_array(lang, settings, assigns) do
+    side = side_atom(settings["direction"])
+
+    with true <- Map.get(assigns, :input_as_recorded?, false),
+         {:ok, %{path: [_ | _] = keys}} <-
+           StreamScript.read(Language.reader(lang), settings["source"], side),
+         [_ | _] = paths <- Map.get(assigns.json_paths || %{}, side, []),
+         path = "$." <> Enum.join(keys, "."),
+         false <- path in paths do
+      path
+    else
+      _found_or_unknown -> nil
+    end
+  end
 
   defp source_of(settings), do: settings(settings)["source"]
 
@@ -1135,6 +1288,7 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
         else: Enum.map(other_errors ++ to_errors, &Language.message(lang, &1))
 
     reads_body? = reads_body?(settings)
+    mode = mode_of(lang, settings)
     memory_mode = memory_mode(settings)
     limit = settings["memory_limit"]
 
@@ -1158,6 +1312,10 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
         location_hints:
           LocationPicker.hints(assigns.name_hints || %{}, assigns.json_paths || %{}),
         reads_body?: reads_body?,
+        mode: mode,
+        modes: modes(lang),
+        flow: if(mode == "stream", do: flow(lang, settings)),
+        missing_array: if(mode == "stream", do: missing_array(lang, settings, assigns)),
         memory_mode: memory_mode,
         memory_mib: default_mib(limit),
         memory_factor: if(is_map(limit), do: Map.get(limit, "factor"), else: lang.body_factor),
@@ -1195,29 +1353,37 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
       <div id={"#{@prefix}-code"} class="group/code">
         <.section_toggle id={"#{@prefix}-code"}>Configuration</.section_toggle>
         <div id={"#{@prefix}-code-content"} class="mt-2 space-y-4 group-data-[collapsed]/code:hidden">
-          <div id={"#{@prefix}-reads-body"} role="radiogroup" aria-label="Body" class="space-y-1">
+          <div id={"#{@prefix}-mode"} role="radiogroup" aria-label="Body" class="space-y-1">
             <div class="alternera-segmented">
               <button
-                :for={{value, label} <- [{true, "Full body"}, {false, "Head only"}]}
+                :for={{mode, label} <- @modes}
                 type="button"
-                id={"#{@prefix}-reads-body-#{value}"}
+                id={"#{@prefix}-mode-#{mode}"}
                 role="radio"
-                aria-checked={to_string(@reads_body? == value)}
-                phx-click="set_reads_body"
-                phx-value-reads_body={to_string(value)}
+                aria-checked={to_string(@mode == mode)}
+                phx-click="set_mode"
+                phx-value-mode={mode}
                 phx-target={@myself}
+                data-confirm={
+                  @lang.stream && @mode != mode && mode_confirm(@lang, @direction, @source, mode)
+                }
                 class="alternera-segment px-3"
               >
                 {label}
               </button>
             </div>
-            <p id={"#{@prefix}-reads-body-note"} class="text-xs text-gray-600 dark:text-gray-300">
-              <%= if @reads_body? do %>
-                <span class="font-medium">Holds the body:</span>
-                the whole body is read first, up to the tenant's limit, and the {@noun} runs once with it.
-              <% else %>
-                <span class="font-medium">Head only:</span>
-                runs on the head and holds no body, so the {@noun} cannot read it. A returned value that goes to the whole body replaces it unread.
+            <p id={"#{@prefix}-mode-note"} class="text-xs text-gray-600 dark:text-gray-300">
+              <%= case @mode do %>
+                <% "full_body" -> %>
+                  <span class="font-medium">Holds the body:</span>
+                  the whole body is read first, up to the tenant's limit, and the {@noun} runs once with it.
+                <% "stream" -> %>
+                  <span class="font-medium">Streams:</span>
+                  the body is never held whole. The script's <span class="font-mono">each(item)</span>
+                  is called for every element of an array as it arrives.
+                <% "head_only" -> %>
+                  <span class="font-medium">Head only:</span>
+                  runs on the head and holds no body, so the {@noun} cannot read it. A returned value that goes to the whole body replaces it unread.
               <% end %>
             </p>
           </div>
@@ -1311,7 +1477,9 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
             </div>
             <p id={"#{@prefix}-memory-note"} class="text-xs text-gray-600 dark:text-gray-300">
               <%= if @memory_mode == "body" do %>
-                {@note_factor} × the body this step holds, at least {@floor_mib} MiB and at most {@ceiling_mib} MiB per call on this node.
+                {@note_factor} × {if @mode == "stream",
+                  do: "the part of the body each call gets",
+                  else: "the body this step holds"}, at least {@floor_mib} MiB and at most {@ceiling_mib} MiB per call on this node.
               <% else %>
                 At most {@ceiling_mib} MiB per call on this node.
               <% end %>
@@ -1329,21 +1497,36 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
             Language: <span class="font-mono">{@lang.name}</span>
           </span>
 
-          <.to_section
-            prefix={@prefix}
-            rows={@rows}
-            result_at={@result_at}
-            named={@named}
-            messages={@to_messages}
-            row_errors={@row_errors}
-            outputs={@outputs}
-            direction={@direction}
-            hints={@location_hints}
-            input_class={@input_class}
-            step_id={@step_id}
-            noun={@noun}
-            myself={@myself}
-          />
+          <%!-- A Stream script writes the body it streams, nothing else: the
+            To list shows that, grayed out and not editable. --%>
+          <fieldset
+            id={"#{@prefix}-targets-fieldset"}
+            disabled={@mode == "stream"}
+            class={@mode == "stream" && "opacity-50 pointer-events-none"}
+          >
+            <.to_section
+              prefix={@prefix}
+              rows={@rows}
+              result_at={@result_at}
+              named={@named}
+              messages={@to_messages}
+              row_errors={@row_errors}
+              outputs={@outputs}
+              direction={@direction}
+              hints={@location_hints}
+              input_class={@input_class}
+              step_id={@step_id}
+              noun={@noun}
+              myself={@myself}
+            />
+          </fieldset>
+          <p
+            :if={@mode == "stream"}
+            id={"#{@prefix}-targets-note"}
+            class="-mt-2 text-xs text-gray-500 dark:text-gray-300"
+          >
+            A stream always writes the body it streams.
+          </p>
 
           <div>
             <div class="flex items-center justify-between mb-1">
@@ -1441,6 +1624,52 @@ defmodule Alternera.PluginWasmFramework.StepEditor do
             >
               <li :for={message <- @source_messages}>{message}</li>
             </ul>
+            <%!-- How the body goes through a Stream script: each part is
+              decoded, given to the script's function and encoded again,
+              none of which the script itself shows. --%>
+            <div
+              :if={@flow}
+              id={"#{@prefix}-records"}
+              class="mt-2 text-xs text-gray-600 dark:text-gray-300"
+            >
+              <p class="font-medium text-gray-700 dark:text-gray-200">
+                How the body goes through the script
+              </p>
+              <ul class="mt-1 space-y-0.5">
+                <li
+                  :for={row <- @flow}
+                  id={"#{@prefix}-flow-#{row.id}"}
+                  class="flex flex-wrap items-center gap-x-1.5"
+                >
+                  <span>{row.part}</span>
+                  <%= if row.drop? do %>
+                    <span class="text-gray-400 dark:text-gray-500">→</span>
+                    <span>dropped</span>
+                  <% end %>
+                  <%= if row.function && not row.drop? do %>
+                    <span class="text-gray-400 dark:text-gray-500">→ decoded →</span>
+                    <span class="px-1 font-mono rounded bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-100">
+                      {row.function}
+                    </span>
+                    <span class="text-gray-400 dark:text-gray-500">→ encoded →</span>
+                    <span>sent in its place</span>
+                  <% end %>
+                  <%= if !row.function && not row.drop? do %>
+                    <span class="text-gray-400 dark:text-gray-500">→</span>
+                    <span>{row.without}</span>
+                  <% end %>
+                </li>
+              </ul>
+              <p
+                :if={@missing_array}
+                id={"#{@prefix}-missing-array"}
+                class="mt-1 text-amber-700 dark:text-amber-300"
+              >
+                The step's exchange has no array at <span class="font-mono">{@missing_array}</span>: check
+                <span class="font-mono">from</span>
+                in the <span class="font-mono">stream</span> line.
+              </p>
+            </div>
           </div>
         </div>
       </div>
