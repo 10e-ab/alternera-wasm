@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the Lua 5.4 step's module, priv/lua54.wasm, from lua54_guest.c and
-# prelude.lua beside this script, the Lua 5.4.7 sources (unmodified) and the
-# framework's guest interface header. The built file is committed with its
+# prelude.lua beside this script, the Lua 5.4.7 sources with
+# lua-written-names.patch (tables that keep the names they are written with)
+# and the framework's guest interface header. The built file is committed with its
 # checksum, so a build of the proxy, CI and the image need no WebAssembly
 # toolchain; rerun this after changing the guest, the prelude or the header,
 # and commit the module with them.
@@ -25,7 +26,8 @@
 # build rather than end up in the snapshot.
 #
 # Bumping a pinned source? Update priv/THIRD_PARTY_NOTICES.txt with it: it
-# names each version and carries its licence text.
+# names each version and carries its licence text. For Lua, the patch has to
+# be carried over too: CONTRIBUTING.md, "Upgrading Lua".
 #
 # KEEP_UNSTRIPPED=/some/path also writes the module with its function
 # names, for reading trap backtraces; never commit that one.
@@ -75,6 +77,7 @@ if [ "$got" != "$LUA_SHA256" ]; then
   exit 1
 fi
 tar -xzf "$tarball" -C "$work"
+patch -s -F 0 -p1 -d "$work/lua-$LUA_VERSION" < "$here/lua-written-names.patch"
 lua="$work/lua-$LUA_VERSION/src"
 
 # A reactor (no main; _initialize sets up the C library), optimised, with a

@@ -75,6 +75,9 @@ end
 -- the glue takes (OMIT_* there); the names and rules are Script's.
 local OMIT_NULLS = {none = 0, objects = 1, arrays = 2, all = 3}
 local OMIT_EMPTY = 4
+-- For a table of outputs: a name in it without a value is not given (the
+-- glue's NOT_GIVEN); in the tables inside it, it is null.
+local NOT_GIVEN = 8
 
 local function shown(v)
   if type(v) == "string" then return '"' .. v .. '"' end
@@ -278,13 +281,14 @@ map = function(list, f)
 end
 
 -- A table's keys in its order: an object's recorded keys first, then the
--- rest as pairs walks them.
+-- rest as pairs walks them. A name it was written with and has no value for
+-- is among them.
 local function ordered_keys(t)
   local keys, seen = {}, {}
-  local recorded = keys_of(t)
+  local recorded, nulls = keys_of(t)
   if recorded ~= nil then
     for _, k in ipairs(recorded) do
-      if rawget(t, k) ~= nil then
+      if rawget(t, k) ~= nil or (nulls ~= nil and nulls[k]) then
         keys[#keys + 1] = k
         seen[k] = true
       end
@@ -315,17 +319,19 @@ end
 local merge_tables
 merge_tables = function(tables)
   local order, values = {}, {}
+  local absent = {} -- names written, and given no value so far
   for _, given in ipairs(tables) do
     local t = unview(given)
     for _, k in ipairs(ordered_keys(t)) do
       local v = rawget(t, k)
       if t ~= given then v = view(v) end
       local existing = values[k]
-      if existing ~= nil then
-        if is_object(existing) and is_object(v) then v = merge_tables({existing, v}) end
+      if existing == nil then
+        if not absent[k] then order[#order + 1] = k end
         values[k] = v
-      else
-        order[#order + 1] = k
+        absent[k] = v == nil or nil
+      elseif v ~= nil then
+        if is_object(existing) and is_object(v) then v = merge_tables({existing, v}) end
         values[k] = v
       end
     end
@@ -336,7 +342,7 @@ merge_tables = function(tables)
     rawset(out, k, values[k])
     if type(k) == "string" then shaped[#shaped + 1] = k end
   end
-  return set_shape(out, shaped)
+  return set_shape(out, shaped, next(absent) ~= nil and absent or nil)
 end
 
 merge = function(...)
@@ -468,7 +474,7 @@ local function outputs_json()
   if value == nil then return "" end
   if not is_object(value) then return nil, "outputs must be a table of names to values" end
   if next(unview(value)) == nil then return "" end
-  local ok, json = pcall(json_encode, value)
+  local ok, json = pcall(json_encode, value, NOT_GIVEN)
   if not ok then return nil, "outputs: " .. tostring(json) end
   return json
 end

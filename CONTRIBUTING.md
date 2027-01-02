@@ -29,6 +29,27 @@ committed with its SHA-256. Rebuilding one does:
   wasi-sdk 34.0, and Wasmtime 51.0.2 to snapshot the two languages (each
   `build.sh` says).
 
+### Upgrading Lua
+
+The Lua in `lua54.wasm` is not stock Lua: `build.sh` applies
+`alternera_plugin_lua54/guest/lua-written-names.patch` to the sources, about
+150 added lines that make a table keep the names it is written with. Its
+first lines say what it changes, and the internals chapter how it works. To
+move to another Lua release:
+
+1. Change `LUA_VERSION` and `LUA_SHA256` in
+   `alternera_plugin_lua54/guest/build.sh` and run it. It stops when a part
+   of the patch no longer fits.
+2. Then make the same change in the new sources by hand and write the patch
+   again with `diff -ru`, keeping its first lines. Look at the order of the
+   instructions in particular: `lopcodes.h`, `lopcodes.c` and `ljumptab.h`
+   must list `OP_WRITTEN` in the same place.
+3. Run the package's tests. `lua54_written_tables_test.exs` fails when the
+   patch has lost its effect. Then run Alternera's
+   `test/alternera/plugins/lua54_conformance_test.exs` against the checkout.
+4. Update the version in `priv/THIRD_PARTY_NOTICES.txt`, the package's
+   `README.md` and its internals chapter.
+
 After a `Cargo.lock` change, run `scripts/rust_third_party_notices.py` and
 commit the regenerated `THIRD_PARTY_NOTICES.txt` files; CI runs it with
 `--check`.

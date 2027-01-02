@@ -1,0 +1,340 @@
+Alternera's change to Lua 5.4.7, applied by build.sh beside this file.
+
+A table written { name = value, ... } keeps the order of its names and
+which of them had no value, so json.encode can write them in that order and
+as null. Lua keeps neither: only the compiler sees how a table is written.
+
+The parser collects the names (lparser.c, llex.h, lcode.c), a new instruction,
+OP_WRITTEN, gives them to the table when it is built (lopcodes.*,
+ljumptab.h, lvm.c), and the table holds them in three new fields
+(lobject.h, ltable.*, lgc.c). alternera_written, which the instruction
+calls, is in lua54_guest.c. A script sees nothing of it.
+
+How it works: docs/internals.adoc, "Tables written with names".
+Moving to another Lua: CONTRIBUTING.md, "Upgrading Lua".
+
+--- a/src/lcode.c
++++ b/src/lcode.c
+@@ -570,6 +570,16 @@
+ 
+ 
+ /*
++** Alternera: add a table to list of constants and return its index.
++*/
++int luaK_tableK (FuncState *fs, Table *t) {
++  TValue o;
++  sethvalue(fs->ls->L, &o, t);
++  return addk(fs, &o, &o);
++}
++
++
++/*
+ ** Add a string to list of constants and return its index.
+ */
+ static int stringK (FuncState *fs, TString *s) {
+--- a/src/lcode.h
++++ b/src/lcode.h
+@@ -91,6 +91,7 @@
+ LUAI_FUNC void luaK_infix (FuncState *fs, BinOpr op, expdesc *v);
+ LUAI_FUNC void luaK_posfix (FuncState *fs, BinOpr op, expdesc *v1,
+                             expdesc *v2, int line);
++LUAI_FUNC int luaK_tableK (FuncState *fs, Table *t);
+ LUAI_FUNC void luaK_settablesize (FuncState *fs, int pc,
+                                   int ra, int asize, int hsize);
+ LUAI_FUNC void luaK_setlist (FuncState *fs, int base, int nelems, int tostore);
+--- a/src/lgc.c
++++ b/src/lgc.c
+@@ -544,6 +544,8 @@
+   const TValue *mode = gfasttm(g, h->metatable, TM_MODE);
+   TString *smode;
+   markobjectN(g, h->metatable);
++  markobjectN(g, h->written);
++  markobjectN(g, h->wmore);
+   if (mode && ttisshrstring(mode) &&  /* is there a weak mode? */
+       (cast_void(smode = tsvalue(mode)),
+        cast_void(weakkey = strchr(getshrstr(smode), 'k')),
+--- a/src/ljumptab.h
++++ b/src/ljumptab.h
+@@ -107,6 +107,7 @@
+ &&L_OP_CLOSURE,
+ &&L_OP_VARARG,
+ &&L_OP_VARARGPREP,
++&&L_OP_WRITTEN,
+ &&L_OP_EXTRAARG
+ 
+ };
+--- a/src/llex.h
++++ b/src/llex.h
+@@ -59,6 +59,8 @@
+ } Token;
+ 
+ 
++#define LASTNAMES	8
++
+ /* state of the lexer plus state of the parser when shared by all
+    functions */
+ typedef struct LexState {
+@@ -75,6 +77,10 @@
+   struct Dyndata *dyd;  /* dynamic structures used by the parser */
+   TString *source;  /* current source name */
+   TString *envn;  /* environment variable name */
++  /* Alternera: the names of the last constructors (see 'writtenname'), each
++     a constant of some function, and where the next ones go */
++  struct Table *names[LASTNAMES];
++  int nextnames;
+ } LexState;
+ 
+ 
+--- a/src/lobject.h
++++ b/src/lobject.h
+@@ -744,6 +744,11 @@
+   Node *lastfree;  /* any free position is before this position */
+   struct Table *metatable;
+   GCObject *gclist;
++  /* Alternera: the names of the constructor this table was written with,
++     or NULL (see 'alternera_written') */
++  struct Table *written;
++  TString *wmore;  /* the same for the names past those, or NULL */
++  l_uint32 wnulls;  /* bit i: name i + 1 had no value there */
+ } Table;
+ 
+ 
+--- a/src/lopcodes.c
++++ b/src/lopcodes.c
+@@ -99,6 +99,7 @@
+  ,opmode(0, 0, 0, 0, 1, iABx)		/* OP_CLOSURE */
+  ,opmode(0, 1, 0, 0, 1, iABC)		/* OP_VARARG */
+  ,opmode(0, 0, 1, 0, 1, iABC)		/* OP_VARARGPREP */
++ ,opmode(0, 0, 0, 0, 0, iABx)		/* OP_WRITTEN */
+  ,opmode(0, 0, 0, 0, 0, iAx)		/* OP_EXTRAARG */
+ };
+ 
+--- a/src/lopcodes.h
++++ b/src/lopcodes.h
+@@ -306,6 +306,8 @@
+ 
+ OP_VARARGPREP,/*A	(adjust vararg parameters)			*/
+ 
++OP_WRITTEN,/*	A Bx	note names K[Bx] as written in R[A] (Alternera)	*/
++
+ OP_EXTRAARG/*	Ax	extra (larger) argument for previous opcode	*/
+ } OpCode;
+ 
+--- a/src/lparser.c
++++ b/src/lparser.c
+@@ -841,9 +841,119 @@
+   int nh;  /* total number of 'record' elements */
+   int na;  /* number of array elements already stored */
+   int tostore;  /* number of array elements pending to be stored */
++  int names;  /* Alternera: constant with the fields' names, or NAMES_* */
++  Table *like;  /* with NAMES_LIKE: earlier names that start as these do */
+ } ConsControl;
+ 
+ 
++#define NAMES_LIKE	(-1)  /* none of its own so far */
++#define NAMES_NO	(-2)  /* not only distinct constant names */
++
++
++/*
++** Alternera: the names of an earlier constructor that start with the first
++** 'n' names of 'cc->like' and go on with 'name' or, when that is NULL, end
++** there; else NULL. A string is one object all through a chunk's parsing.
++*/
++static Table *likenames (LexState *ls, ConsControl *cc, unsigned int n,
++                         TString *name) {
++  int i;
++  for (i = 0; i < LASTNAMES; i++) {
++    Table *t = ls->names[i];
++    unsigned int same = (t == cc->like) ? n : 0;
++    if (t == NULL || (name ? t->alimit <= n : t->alimit != n)) continue;
++    if (name && tsvalue(&t->array[n]) != name) continue;
++    while (same < n &&
++           tsvalue(&t->array[same]) == tsvalue(&cc->like->array[same]))
++      same++;
++    if (same == n) return t;
++  }
++  return NULL;
++}
++
++
++static void addname (lua_State *L, Table *names, TString *s, int i) {
++  TValue name, place;
++  setsvalue(L, &name, s);
++  setivalue(&place, i);
++  luaH_set(L, names, &name, &place);
++  luaC_barrierback(L, obj2gco(names), &name);
++  luaH_setint(L, names, i, &name);
++}
++
++
++/*
++** Alternera: gives the constructor names of its own, starting with the
++** first 'n' of 'cc->like'.
++*/
++static void ownnames (FuncState *fs, ConsControl *cc, int n) {
++  lua_State *L = fs->ls->L;
++  Table *names = luaH_new(L);
++  int i;
++  sethvalue2s(L, L->top.p, names);  /* anchor it */
++  luaD_inctop(L);
++  cc->names = luaK_tableK(fs, names);
++  L->top.p--;
++  for (i = 0; i < n; i++)
++    addname(L, names, tsvalue(&cc->like->array[i]), i + 1);
++}
++
++
++/*
++** Alternera: notes the name of the field being read, in written order.
++** Rows of data have the same names, so a constructor makes a table of them
++** only when none of the last ones starts with the names read so far.
++*/
++static void writtenname (FuncState *fs, ConsControl *cc, expdesc *key) {
++  TString *name;
++  int n = cc->nh - 1;  /* names before this one */
++  if (cc->names == NAMES_NO) return;
++  if (!alternera_written_tables || key->k != VKSTR) {
++    cc->names = NAMES_NO;
++    return;
++  }
++  name = key->u.strval;
++  if (cc->names == NAMES_LIKE) {
++    Table *t = likenames(fs->ls, cc, cast_uint(n), name);
++    if (t != NULL) {
++      cc->like = t;
++      return;
++    }
++    ownnames(fs, cc, n);
++  }
++  if (isabstkey(luaH_getstr(hvalue(&fs->f->k[cc->names]), name)))
++    addname(fs->ls->L, hvalue(&fs->f->k[cc->names]), name, cc->nh);
++  else  /* a repeated name */
++    cc->names = NAMES_NO;
++}
++
++
++/*
++** Alternera: the end of a constructor for the table in 'reg': its names, if
++** it keeps them, are a constant that OP_WRITTEN gives the table.
++*/
++static void writtennames (FuncState *fs, ConsControl *cc, int reg) {
++  LexState *ls = fs->ls;
++  Table *t = NULL;
++  if (cc->names == NAMES_NO || cc->nh == 0) return;
++  if (cc->names == NAMES_LIKE) {
++    t = likenames(ls, cc, cast_uint(cc->nh), NULL);
++    if (t != NULL)
++      cc->names = luaK_tableK(fs, t);
++    else
++      ownnames(fs, cc, cc->nh);
++  }
++  if (t == NULL) {  /* names of its own */
++    t = hvalue(&fs->f->k[cc->names]);
++    luaH_resize(ls->L, t, cc->nh, cc->nh);  /* an array of just the names */
++    ls->names[ls->nextnames] = t;
++    ls->nextnames = (ls->nextnames + 1) % LASTNAMES;
++  }
++  if (cc->names <= MAXARG_Bx)
++    luaK_codeABx(fs, OP_WRITTEN, reg, cast_uint(cc->names));
++}
++
++
+ static void recfield (LexState *ls, ConsControl *cc) {
+   /* recfield -> (NAME | '['exp']') = exp */
+   FuncState *fs = ls->fs;
+@@ -856,6 +966,7 @@
+   else  /* ls->t.token == '[' */
+     yindex(ls, &key);
+   cc->nh++;
++  writtenname(fs, cc, &key);
+   checknext(ls, '=');
+   tab = *cc->t;
+   luaK_indexed(fs, &tab, &key);
+@@ -897,6 +1008,7 @@
+   /* listfield -> exp */
+   expr(ls, &cc->v);
+   cc->tostore++;
++  cc->names = NAMES_NO;
+ }
+ 
+ 
+@@ -931,6 +1043,8 @@
+   ConsControl cc;
+   luaK_code(fs, 0);  /* space for extra arg. */
+   cc.na = cc.nh = cc.tostore = 0;
++  cc.names = NAMES_LIKE;
++  cc.like = NULL;
+   cc.t = t;
+   init_exp(t, VNONRELOC, fs->freereg);  /* table will be at stack top */
+   luaK_reserveregs(fs, 1);
+@@ -945,6 +1059,7 @@
+   check_match(ls, '}', '{', line);
+   lastlistfield(fs, &cc);
+   luaK_settablesize(fs, pc, t->u.info, cc.na, cc.nh);
++  writtennames(fs, &cc, t->u.info);
+ }
+ 
+ /* }====================================================================== */
+@@ -1955,6 +2070,8 @@
+   luaC_objbarrier(L, funcstate.f, funcstate.f->source);
+   lexstate.buff = buff;
+   lexstate.dyd = dyd;
++  memset(lexstate.names, 0, sizeof(lexstate.names));
++  lexstate.nextnames = 0;
+   dyd->actvar.n = dyd->gt.n = dyd->label.n = 0;
+   luaX_setinput(L, &lexstate, z, funcstate.f->source, firstchar);
+   mainfunc(&lexstate, &funcstate);
+--- a/src/ltable.c
++++ b/src/ltable.c
+@@ -627,6 +627,9 @@
+   GCObject *o = luaC_newobj(L, LUA_VTABLE, sizeof(Table));
+   Table *t = gco2t(o);
+   t->metatable = NULL;
++  t->written = NULL;
++  t->wmore = NULL;
++  t->wnulls = 0;
+   t->flags = cast_byte(maskflags);  /* table has no metamethod fields */
+   t->array = NULL;
+   t->alimit = 0;
+--- a/src/ltable.h
++++ b/src/ltable.h
+@@ -31,6 +31,17 @@
+ #define allocsizenode(t)	(isdummy(t) ? 0 : sizenode(t))
+ 
+ 
++/*
++** Alternera: a constructor whose fields all have constant, distinct names
++** ends with OP_WRITTEN, which gives the new table and those names to
++** 'alternera_written'. The names are a table [i] = name, [name] = i, whose
++** array part is exactly the names; a constant of the function. Defined by
++** the program around Lua; the parser does this while the flag is set.
++*/
++extern int alternera_written_tables;
++extern void alternera_written (lua_State *L, Table *t, Table *names);
++
++
+ /* returns the Node, given the value of a table entry */
+ #define nodefromval(v)	cast(Node *, (v))
+ 
+--- a/src/lvm.c
++++ b/src/lvm.c
+@@ -1065,6 +1065,7 @@
+ #define RB(i)	(base+GETARG_B(i))
+ #define vRB(i)	s2v(RB(i))
+ #define KB(i)	(k+GETARG_B(i))
++#define KBx(i)	(k+GETARG_Bx(i))
+ #define RC(i)	(base+GETARG_C(i))
+ #define vRC(i)	s2v(RC(i))
+ #define KC(i)	(k+GETARG_C(i))
+@@ -1886,6 +1887,11 @@
+           L->oldpc = 1;  /* next opcode will be seen as a "new" line */
+         }
+         updatebase(ci);  /* function has new base after adjustment */
++        vmbreak;
++      }
++      vmcase(OP_WRITTEN) {
++        StkId ra = RA(i);
++        Protect(alternera_written(L, hvalue(s2v(ra)), hvalue(KBx(i))));
+         vmbreak;
+       }
+       vmcase(OP_EXTRAARG) {

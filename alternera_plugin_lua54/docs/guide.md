@@ -12,6 +12,12 @@ outputs; json.decode/encode, json.null, obj, arr, blank, omit_blank,
 map, merge; store.get/put/update/delete/list, tenant.var,
 tenant.secret, pipeline.call(name, inputs), fail(type, message,
 status), now, time.add, uuid, random.int/string/pick, and log(...).
+A table written with fixed names, { id = x, ["ship-to"] = y, note = nil },
+keeps the written order in JSON and writes a name whose value is nil as
+null; note = omit_blank(v) leaves the name out instead. A computed or
+repeated key or a list item in the braces loses both (keys sorted, nils
+dropped): use obj(...) there, or add the computed key afterwards. A nil
+outputs.name or pipeline.call input is not given.
 Numbers print as Lua 5.4 prints them (tostring(1e15) is "1e+15");
 json.encode writes them as script does. pcall catches fail and store
 errors, as a table with type and message. There is no resources.*

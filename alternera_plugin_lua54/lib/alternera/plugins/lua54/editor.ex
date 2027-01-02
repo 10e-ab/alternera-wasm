@@ -38,6 +38,13 @@ defmodule Alternera.Plugins.Lua54.Editor do
         leaves out nulls and empty objects and arrays when its options, <code>omit_nulls</code>
         and <code>omit_empty</code>, say so.
       </p>
+      <p>
+        A table written with names, <code>{"{ id = 1, note = nil }"}</code>, keeps their order in the JSON and writes a name without a value as null.
+        <code>{"note = omit_blank(v)"}</code>
+        leaves the name out when <code>v</code>
+        is blank. With a computed key, a repeated name or a list item in the braces, use
+        <code>obj</code> instead.
+      </p>
       <p :if={@direction == "response"}>
         It reads <code>res</code>
         (<code>res.body</code>, <code>res.headers</code>, <code>res.status</code>) and the request as it was forwarded, <code>req</code>, without its body.
