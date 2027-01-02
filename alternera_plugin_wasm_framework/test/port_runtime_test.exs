@@ -251,7 +251,7 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
       call: fn _op, _arg, state ->
         [{port, _depth, _state}] = Pool.rows(self())
         {:os_pid, os_pid} = Port.info(port, :os_pid)
-        {_out, 0} = System.cmd("kill", ["-STOP", Integer.to_string(os_pid)])
+        stop(os_pid)
         send(test, {:stopped, port, os_pid})
         {{:ok, "[]"}, state}
       end,
@@ -268,6 +268,18 @@ defmodule Alternera.PluginWasmFramework.PortRuntimeTest do
     assert Port.info(port) == nil
     assert held_by_process() == before
     wait_until(fn -> not Compiler.alive_pid?(os_pid) end)
+  end
+
+  # `kill` returns before the process has stopped: on a busy machine it could
+  # still answer, and stop once it is back in the pool, in another test's call.
+  defp stop(os_pid) do
+    pid = Integer.to_string(os_pid)
+    {_out, 0} = System.cmd("kill", ["-STOP", pid])
+
+    wait_until(fn ->
+      {state, 0} = System.cmd("ps", ["-o", "state=", "-p", pid])
+      String.starts_with?(String.trim(state), "T")
+    end)
   end
 
   defp wait_until(check, left \\ 200) do
