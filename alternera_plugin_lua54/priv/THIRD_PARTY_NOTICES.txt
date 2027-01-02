@@ -4,7 +4,8 @@ The module is built by guest/build.sh, which pins the versions below.
 Update this file when it pins another one.
 
 ==============================================================================
-Lua 5.4.7, unmodified
+Lua 5.4.7, modified: guest/lua-written-names.patch makes a table keep the
+names it is written with
 https://www.lua.org
 ==============================================================================
 

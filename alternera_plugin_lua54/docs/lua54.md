@@ -12,6 +12,8 @@ exchange and writes one place of it. It offers the API a
 store, `pipeline.call`), on the Lua 5.4 language as its manual
 describes it: integers that wrap at 64 bits, `goto`, the `//` and
 bitwise operators, `utf8`, and numbers written as Lua 5.4 writes them.
+One thing is added to the language: a table remembers the names it is
+written with, for [its JSON](#json).
 Add one to a pipeline from [**Pipelines**](app:/pipelines).
 
 ```yaml
@@ -228,6 +230,35 @@ order through `json.decode` and `json.encode`, `obj` builds one in the
 order of its arguments, and an empty `json.decode`d array stays an
 array. `json.decode` builds every table at once; its `lazy` option is
 accepted and changes nothing.
+
+A table written with names keeps them in the order you wrote them, and
+`json.encode` writes a name whose value is `nil` as null, so a mapping
+can be plain Lua:
+
+```lua
+return json.encode({
+  id = order.orderId,
+  ["ship-to"] = order.address,
+  discount = order.discount,            -- null when the order has none
+  note = omit_blank(order.note),        -- left out when blank
+})
+```
+
+- A key you add later (`out.total = 5`) comes after the written ones, and
+  several of them in alphabetical order. Setting a key that has a value to
+  `nil` removes it; one written without a value is null again.
+- To everything but JSON a name without a value is not there, as in Lua:
+  `pairs` skips it, and `merge` keeps the value another table has (with
+  none, it is still null in the JSON). An input of `pipeline.call` or an
+  entry of `outputs` that is `nil` is not given at all.
+- In data it is null, as in JSON: in a table inside such an input or
+  output (`outputs.order = { id = 1, note = nil }`), in a value put in a
+  store or given to `store.get` as its fallback, and in a value the script returns to a variable. A script that
+  reads the value back gets `json.null`, which `blank(v)` is true for.
+- The table must have only fixed names, each once. With a list item, a
+  computed key (`[name] = v`) or a repeated name among them, all its keys
+  come in alphabetical order and those without a value are dropped. Use
+  `obj(...)` there, or add the computed key afterwards.
 
 `json.encode(v, { omit_nulls = "objects", omit_empty = true })` leaves
 things out, by Script's rules. `omit_nulls` says where a null is dropped:

@@ -8,8 +8,10 @@ on `alternera_plugin_wasm_framework`.
   (`priv/lua54.wasm.sha256`), so nothing here needs a WebAssembly
   toolchain. `guest/build.sh` rebuilds it from `guest/lua54_guest.c`,
   `guest/prelude.lua` (the script's API) and the Lua 5.4.7 sources,
-  unmodified and checked against their SHA-256, with wasi-sdk 34.0 and
-  Wasmtime 51.0.2; any other version is refused.
+  checked against their SHA-256 and patched with
+  `guest/lua-written-names.patch` (a table keeps the names it is written
+  with), with wasi-sdk 34.0 and Wasmtime 51.0.2; any other version is
+  refused.
 - `lib/`: the plugin, its editor (the framework's `StepEditor`) and the
   colouring it registers with the proxy's code editor.
 - `docs/`: the user guide page (`lua54.md`), the assistant's notes

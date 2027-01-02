@@ -8,7 +8,7 @@ memory limit, a time limit and only the host calls the step allows.
 |---|---|
 | [`alternera_plugin_wasm_framework`](alternera_plugin_wasm_framework) | The runtime, the step, the editor and the guest interface every language step shares. Holds no plugin. |
 | [`alternera_plugin_javascript`](alternera_plugin_javascript) | The JavaScript step (QuickJS). |
-| [`alternera_plugin_lua54`](alternera_plugin_lua54) | The Lua 5.4 step, with Script's API. |
+| [`alternera_plugin_lua54`](alternera_plugin_lua54) | The Lua 5.4 step, with Script's API. Its Lua carries [a small patch of ours](alternera_plugin_lua54/guest/lua-written-names.patch). |
 | [`alternera_plugin_wasm_module`](alternera_plugin_wasm_module) | A step that runs a module a tenant uploads. |
 
 They are built on the plugin SDK,

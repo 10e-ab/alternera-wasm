@@ -19,7 +19,8 @@ colouring.
 [[lua54-plugin-module]]
 ==== The module
 
-`priv/lua54.wasm` is Lua 5.4.7, unmodified, and the glue
+`priv/lua54.wasm` is Lua 5.4.7 with one patch of ours
+(<<lua54-plugin-written>>) and the glue
 `guest/lua54_guest.c` on `alternera_guest.h`, built by `guest/build.sh`
 with wasi-sdk 34.0 as a WASI reactor. The script refuses another
 wasi-sdk and checks the Lua tarball's SHA-256. It compiles the core and
@@ -168,6 +169,62 @@ or array that the options leave out. A container's own entries are settled
 before its parent asks about it, so the innermost goes first, as in
 Script's (the SDK's `Plugin.JsonOmit`), and nothing is built twice.
 
+[[lua54-plugin-written]]
+==== Tables written with names
+
+`{ id = 1, note = nil }` keeps the order of its names in JSON and writes
+`note` as null, as in Script. Lua itself has lost both once the table is
+built, so `guest/lua-written-names.patch`, which `guest/build.sh` applies
+to the sources, makes the compiler keep them:
+
+* The parser (`writtenname` in `lparser.c`) collects the names of a
+  constructor whose keys are all constant, distinct strings into a names
+  table, a constant of the function: `[i] = name` in written order and
+  `[name] = i`. A computed or repeated key or a list item gives the
+  constructor none, and it is plain Lua. To the parser a key in
+  parentheses (`[("z")]`) or a `<const>` local's string is constant too,
+  where Script takes it for computed. Constructors with the same names share
+  one names table: the lexer's state keeps the last eight, and a constructor
+  makes its own only when none of them starts with the names read so far
+  (`likenames`), so a long list of rows written in a script costs one table
+  and not one for each row.
+* A new instruction at the end of the constructor, `OP_WRITTEN`, calls
+  `alternera_written`, which points the table at its names and notes which
+  of them have no value. `omit_blank`'s marker is removed there and not
+  noted. It comes after the constructor's own instructions, which are
+  Lua's, so an error inside the braces names its own line.
+* `struct Table` has three fields more: `written`, the names table;
+  `wnulls`, a bit for each of the first 32 names, set when it was written
+  without a value; and `wmore`, a string of such bits for the names past
+  them, made only when one of those has no value. The collector marks the
+  two references with the table. A table is 44 bytes where it was 32,
+  which the allocator gives the same 48-byte block.
+
+The patch is carried over by hand to another Lua release; the steps are in
+the repository's `CONTRIBUTING.md`, "Upgrading Lua".
+
+The flag `alternera_written_tables` is off while the prelude compiles, so
+the API's own tables are plain.
+
+Nothing is stored for a name without a value, so `pairs`, `next`, `#`,
+indexing and `getmetatable` see plain Lua, and a metatable of the script's
+own changes nothing of it. The writer (`walk_table`) goes through the
+written names first: a name with a value is written, one without is null
+when its bit is set and left out otherwise. The other keys follow, sorted.
+A name left out by `omit_blank` and set later takes its written place, as
+in Script. With `NOT_GIVEN`, the flag for `outputs` and a host call's
+arguments, a null name of the outermost table is skipped, an output or an
+input not given; the value of `store.put` and the fallback of `store.get`
+are written without it.
+`merge` collects the names no table gives a value and sets the result's
+names and bits with `set_shape`. Its names are the key list its shape keeps
+anyway, cut to size, so a script that merges in a loop keeps no second list
+for each result.
+
+Filling a table of constants this way costs less than `obj`, which looks
+its shape up by the names it is given: the step alone took 16 % less time
+for a 9 KB mapping with plain tables, and 21 % less for a 100 KB one.
+
 [[lua54-plugin-stream]]
 ==== Stream mode
 
@@ -217,9 +274,10 @@ The package's `test/` runs the SDK's plugin contract, the framework's
 language contract (every scenario, none skipped) and `lua54_api_test.exs`,
 the API as cases: results, bodies, JSON and `pairs`, the language's own
 numbers, errors, the store, time, identifiers and randomness.
+`lua54_written_tables_test.exs` has the tables written with names.
 `lua54_source_test.exs` has the reader and `lua54_stream_test.exs` the
 Stream mode: every body in pieces of 1, 7 and 4,096 bytes and whole. The proxy's
 `test/alternera/plugins/lua54_conformance_test.exs` runs every
-`ScriptConformance` case through the step: 254 of 288 pass, 3 differ on
-purpose (a memory limit is `memory_limit`) and 31 use what the step does
-not offer (records, `xml`, `os`, `random.seed`).
+`ScriptConformance` case through the step: 283 of 309 pass, 4 differ on
+purpose (a memory limit is `memory_limit`; `each` on a held text) and 22
+use what the step does not offer (`xml`, `os`, `random.seed`).

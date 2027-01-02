@@ -1,5 +1,6 @@
 /*
- * The Lua 5.4 step's guest: Lua 5.4.7, unmodified, on the framework's guest
+ * The Lua 5.4 step's guest: Lua 5.4.7, with lua-written-names.patch beside
+ * this file (the names a table is written with), on the framework's guest
  * interface, version 0 (alternera_guest.h). Built by build.sh beside it into
  * ../priv/lua54.wasm.
  *
@@ -18,6 +19,8 @@
  *   - an allocator on the guest interface's memory limit (`l_alloc`);
  *   - the JSON codec, which records an object's key order in a shared
  *     metatable (its "shape") so json.encode writes the keys as they came;
+ *   - written tables, `{ name = value }`, which keep their names' order and
+ *     those without a value (`alternera_written`);
  *   - `obj` and `arr`, and `pairs` in a fixed order (Luerl's), so a script
  *     that walks a table gives the same output on every call;
  *   - host calls, the held bodies, the clock, UUIDs and time.add.
@@ -41,7 +44,11 @@
 #include "lauxlib.h"
 #include "lua.h"
 #include "lualib.h"
+#include "lapi.h"
+#include "lgc.h"
 #include "lstate.h"
+#include "lstring.h"
+#include "ltable.h"
 
 static const char alt_prelude[] = {
 #embed "prelude.lua"
@@ -378,8 +385,92 @@ static int key_cmp(const void *a, const void *b) {
   }
 }
 
+/* ===================================================================== */
+/* Written tables: `{ name = value, ... }`                                */
+/* ===================================================================== */
+
+/* A table made by a constructor whose fields all have constant, distinct
+ * names keeps those names, in written order, where Lua keeps its metatable:
+ * in the table itself (`written`, lua-written-names.patch), so a script sees
+ * nothing of it and any metatable goes beside it. The names are one table
+ * for the constructor, [i] = name and [name] = i; for a table merge made,
+ * its shape's `__keys`, which has no [name] = i. A bit set in the table says
+ * which names had no value there: each is JSON's null while it has none. A
+ * name omit_blank left out is one without a value that is not in that set, as
+ * a name removed later is. The set is `wnulls` for the first WRITTEN_BITS
+ * names and the bytes of `wmore`, made for the first null past them. */
+#define WRITTEN_BITS 32
+
+int alternera_written_tables = 0; /* set once the prelude is compiled */
+static const Table *alt_omit;     /* what omit_blank makes of a blank value */
+
+static unsigned names_count(const Table *names) { return names->alimit; }
+
+static TString *name_at(const Table *names, unsigned i) { return tsvalue(&names->array[i]); }
+
+/* Pushes a value read from a table with Lua's own functions. */
+static void push_value(lua_State *L, const TValue *value) {
+  setobj2s(L, L->top.p, value);
+  api_incr_top(L);
+}
+
+/* Whether name `i` was written without a value. */
+static int wrote_null(const Table *t, unsigned i) {
+  if (i < WRITTEN_BITS) return t->wnulls >> i & 1;
+  i -= WRITTEN_BITS;
+  return t->wmore && (getstr(t->wmore)[i / 8] >> (i % 8) & 1);
+}
+
+static void note_null(lua_State *L, Table *t, unsigned i) {
+  if (i < WRITTEN_BITS) {
+    t->wnulls |= (l_uint32)1 << i;
+    return;
+  }
+  i -= WRITTEN_BITS;
+  if (!t->wmore) {
+    /* Not a value a script can reach, so its length need not make it short. */
+    size_t bytes = (names_count(t->written) - WRITTEN_BITS + 7) / 8;
+    TString *more = luaS_createlngstrobj(L, bytes);
+    memset(getstr(more), 0, bytes);
+    t->wmore = more;
+    luaC_objbarrier(L, t, more);
+  }
+  getstr(t->wmore)[i / 8] |= (char)(1 << (i % 8));
+}
+
+static void set_names(lua_State *L, Table *t, Table *names) {
+  t->written = names;
+  luaC_objbarrier(L, t, names);
+}
+
+/* Whether name `i` is JSON's null now: written without a value, and given
+ * none since. */
+static int null_now(Table *t, unsigned i) {
+  return wrote_null(t, i) && isempty(luaH_getstr(t, name_at(t->written, i)));
+}
+
+static int any_null_now(Table *t) {
+  if (!t->written) return 0;
+  if (!t->wnulls && !t->wmore) return 0;
+  unsigned n = names_count(t->written);
+  for (unsigned i = 0; i < n; i++)
+    if (null_now(t, i)) return 1;
+  return 0;
+}
+
+/* The end of such a constructor (OP_WRITTEN): `t` has its values. */
+void alternera_written(lua_State *L, Table *t, Table *names) {
+  unsigned n = names_count(names);
+  set_names(L, t, names);
+  for (unsigned i = 0; i < n; i++) {
+    TValue *value = (TValue *)luaH_getstr(t, name_at(names, i));
+    if (isempty(value)) note_null(L, t, i);
+    else if (ttistable(value) && hvalue(value) == alt_omit) setempty(value);
+  }
+}
+
 /* Pushes an array of the keys of the table at `idx` in that order, leaving
- * out those `skip` (a set table, or 0) holds. */
+ * out the strings `skip` (a set table, or 0) holds. */
 static void push_sorted_keys(lua_State *L, int idx, int skip) {
   idx = lua_absindex(L, idx);
   if (skip) skip = lua_absindex(L, skip);
@@ -389,7 +480,7 @@ static void push_sorted_keys(lua_State *L, int idx, int skip) {
   lua_pushnil(L);
   while (lua_next(L, idx)) {
     lua_pop(L, 1);
-    if (skip) {
+    if (skip && lua_type(L, -1) == LUA_TSTRING) {
       lua_pushvalue(L, -1);
       int seen = lua_rawget(L, skip) != LUA_TNIL;
       lua_pop(L, 1);
@@ -542,14 +633,18 @@ static int number_text(lua_State *L, int idx, char *tmp, size_t size) {
 /* Writing a Lua value as JSON text: an array is a table marked as one whose
  * keys are all 1..n, or an unmarked one whose keys are exactly 1..n; an
  * object writes its recorded keys first, then the others in Luerl's
- * order.
+ * order. A written table is an object while it has a name that is null.
  *
  * `omit` is what json.encode's options leave out (OMIT_*). An entry is
  * written first and taken back when it turns out to be one of those
  * (`dropped`), so an object or array that only held such entries is empty
  * by the time its own parent asks: the innermost goes first. `last` says
- * what `walk` just wrote. The value itself is never left out. */
-enum { OMIT_NULL_KEYS = 1, OMIT_NULL_ELEMENTS = 2, OMIT_EMPTY = 4 };
+ * what `walk` just wrote. The value itself is never left out.
+ *
+ * NOT_GIVEN is for a table of inputs, outputs or options: a name written
+ * there without a value is one not given, and only in the tables inside it
+ * a null. */
+enum { OMIT_NULL_KEYS = 1, OMIT_NULL_ELEMENTS = 2, OMIT_EMPTY = 4, NOT_GIVEN = 8 };
 enum { WROTE_VALUE, WROTE_NULL, WROTE_EMPTY };
 
 typedef struct {
@@ -573,6 +668,15 @@ static int dropped(walk_t *w, size_t mark, int nulls) {
 
 static int walk(walk_t *w, int idx, int depth);
 
+static int key_text(walk_t *w, const char *s, size_t n) {
+  if (!valid_utf8((const unsigned char *)s, n)) {
+    snprintf(w->err, sizeof w->err, "a key is not valid UTF-8");
+    return -1;
+  }
+  enc_string(w->b, s, n);
+  return 0;
+}
+
 static int walk_key(walk_t *w, int idx) {
   lua_State *L = w->L;
   int t = lua_type(L, idx);
@@ -589,12 +693,31 @@ static int walk_key(walk_t *w, int idx) {
     snprintf(w->err, sizeof w->err, "a table key of type %s cannot be a JSON object key", kind);
     return -1;
   }
-  if (!valid_utf8((const unsigned char *)s, n)) {
-    snprintf(w->err, sizeof w->err, "a key is not valid UTF-8");
-    return -1;
-  }
-  enc_string(w->b, s, n);
+  return key_text(w, s, n);
+}
+
+/* Writes the entry whose value is on the top of the stack, popped, its key
+ * the name `s`; `*first` is whether nothing of the object is written yet. */
+static int walk_named(walk_t *w, const char *s, size_t n, int depth, int *first) {
+  size_t mark = w->b->n;
+  if (!*first) buf_byte(w->b, ',');
+  if (key_text(w, s, n)) return -1;
+  buf_byte(w->b, ':');
+  if (walk(w, -1, depth + 1)) return -1;
+  lua_pop(w->L, 1);
+  if (!dropped(w, mark, OMIT_NULL_KEYS)) *first = 0;
   return 0;
+}
+
+/* Pushes the names in the array at `names` as a set. */
+static void push_name_set(lua_State *L, int names) {
+  lua_newtable(L);
+  lua_Integer n = (lua_Integer)lua_rawlen(L, names);
+  for (lua_Integer i = 1; i <= n; i++) {
+    lua_rawgeti(L, names, i);
+    lua_pushboolean(L, 1);
+    lua_rawset(L, -3);
+  }
 }
 
 static int walk_table(walk_t *w, int idx, int depth) {
@@ -607,8 +730,8 @@ static int walk_table(walk_t *w, int idx, int depth) {
   }
   if (is_reg(L, idx, K_OMIT)) {
     snprintf(w->err, sizeof w->err,
-             "omit_blank(...) leaves a value out of obj(...) or arr(...) only; elsewhere test it "
-             "with blank(v)");
+             "omit_blank(...) leaves a value out of obj(...), arr(...) or { name = ... } only; "
+             "elsewhere test it with blank(v)");
     return -1;
   }
   if (depth > MAX_DEPTH) {
@@ -617,7 +740,8 @@ static int walk_table(walk_t *w, int idx, int depth) {
     return -1;
   }
   luaL_checkstack(L, 8, "nesting");
-  int kind = marked(L, idx);
+  Table *t = (Table *)lua_topointer(L, idx);
+  int kind = any_null_now(t) ? 1 : marked(L, idx);
   /* Count the keys and see whether they are 1..n. */
   lua_Integer count = 0, max = 0;
   int all_index = 1;
@@ -654,40 +778,56 @@ static int walk_table(walk_t *w, int idx, int depth) {
 
   /* An object: its recorded keys that are still there, then the rest. */
   buf_byte(w->b, '{');
+  int top = lua_gettop(L);
   lua_Integer written = 0;
-  int have_order = 0;
-  if (lua_getmetatable(L, idx)) {
-    if (lua_getfield(L, -1, "__keys") == LUA_TTABLE) have_order = 1;
-    lua_remove(L, -2);
-  } else
-    lua_pushnil(L);
-  int order = lua_gettop(L);
-  lua_newtable(L);
-  int seen = lua_gettop(L);
-  if (have_order) {
-    lua_Integer n = (lua_Integer)lua_rawlen(L, order);
-    for (lua_Integer i = 1; i <= n; i++) {
-      lua_rawgeti(L, order, i);
-      lua_pushvalue(L, -1);
-      if (lua_rawget(L, idx) == LUA_TNIL) {
-        lua_pop(L, 2);
+  int skip = 0; /* the recorded keys as a set */
+  if (t->written) {
+    Table *names = t->written;
+    unsigned n = names_count(names);
+    int given_only = depth == 0 && (w->omit & NOT_GIVEN);
+    for (unsigned i = 0; i < n; i++) {
+      TString *name = name_at(names, i);
+      const TValue *value = luaH_getstr(t, name);
+      if (!isempty(value)) {
+        push_value(L, value);
+        written++;
+      } else if (!given_only && wrote_null(t, i)) {
+        lua_pushnil(L);
+      } else
         continue;
+      if (walk_named(w, getstr(name), tsslen(name), depth, &first)) return -1;
+    }
+    if (written < count) {
+      TValue set;
+      sethvalue(L, &set, names);
+      push_value(L, &set);
+      if (isdummy(names)) push_name_set(L, lua_gettop(L));
+      skip = lua_gettop(L);
+    }
+  } else if (kind == 1 && lua_getmetatable(L, idx)) {
+    if (lua_getfield(L, -1, "__keys") == LUA_TTABLE) {
+      int order = lua_gettop(L);
+      lua_Integer n = (lua_Integer)lua_rawlen(L, order);
+      for (lua_Integer i = 1; i <= n; i++) {
+        lua_rawgeti(L, order, i);
+        lua_pushvalue(L, -1);
+        if (lua_rawget(L, idx) != LUA_TNIL) {
+          size_t len;
+          const char *name = lua_tolstring(L, -2, &len);
+          if (walk_named(w, name, len, depth, &first)) return -1;
+          written++;
+          lua_pop(L, 1);
+        } else
+          lua_pop(L, 2);
       }
-      lua_pushvalue(L, -2);
-      lua_pushboolean(L, 1);
-      lua_rawset(L, seen);
-      size_t mark = w->b->n;
-      if (!first) buf_byte(w->b, ',');
-      if (walk_key(w, -2)) return -1;
-      buf_byte(w->b, ':');
-      if (walk(w, -1, depth + 1)) return -1;
-      lua_pop(L, 2);
-      if (!dropped(w, mark, OMIT_NULL_KEYS)) first = 0;
-      written++;
+      if (written < count) {
+        push_name_set(L, order);
+        skip = lua_gettop(L);
+      }
     }
   }
   if (written < count) {
-    push_sorted_keys(L, idx, have_order ? seen : 0);
+    push_sorted_keys(L, idx, skip);
     int keys = lua_gettop(L);
     lua_Integer n = (lua_Integer)lua_rawlen(L, keys);
     for (lua_Integer i = 1; i <= n; i++) {
@@ -702,9 +842,8 @@ static int walk_table(walk_t *w, int idx, int depth) {
       lua_pop(L, 2);
       if (!dropped(w, mark, OMIT_NULL_KEYS)) first = 0;
     }
-    lua_pop(L, 1);
   }
-  lua_pop(L, 2);
+  lua_settop(L, top);
   buf_byte(w->b, '}');
   w->last = first ? WROTE_EMPTY : WROTE_VALUE;
   return 0;
@@ -1212,18 +1351,53 @@ static int l_arr(lua_State *L) {
   return 1;
 }
 
-/* __shape(t, keys): gives `t` the object metatable of `keys`. */
+/* __shape(t, keys, nulls): gives `t` the object metatable of `keys`, and
+ * their order as if it was written with them, so that it outlasts another
+ * metatable; those in the set `nulls`, or none for nil, had no value. */
 static int l_set_shape(lua_State *L) {
   luaL_checktype(L, 1, LUA_TTABLE);
   luaL_checktype(L, 2, LUA_TTABLE);
+  lua_settop(L, 3);
+  int n = (int)lua_rawlen(L, 2);
   push_shape(L, 2);
+  lua_getfield(L, 4, "__keys");
+  /* The shape's own keys serve as the names, once the array is just them: a
+   * table of names beside them would be kept for every shape. */
+  Table *names = (Table *)lua_topointer(L, 5);
+  if (luaH_realasize(names) != (unsigned)n || !isdummy(names)) luaH_resize(L, names, (unsigned)n, 0);
+  Table *t = (Table *)lua_topointer(L, 1);
+  set_names(L, t, names);
+  for (int i = 1; i <= n && !lua_isnil(L, 3); i++) {
+    lua_rawgeti(L, 2, i);
+    if (lua_rawget(L, 3) != LUA_TNIL) note_null(L, t, (unsigned)i - 1);
+    lua_pop(L, 1);
+  }
+  lua_settop(L, 4);
   lua_setmetatable(L, 1);
   lua_settop(L, 1);
   return 1;
 }
 
-/* __keys(t): the recorded key order of an object, or nil. */
+/* __keys(t): the recorded key order of an object, or nil; then, for a
+ * written table, the set of those that are null now, or nil for none. */
 static int l_keys(lua_State *L) {
+  if (lua_type(L, 1) != LUA_TTABLE) return 0;
+  Table *t = (Table *)lua_topointer(L, 1);
+  if (t->written) {
+    unsigned n = names_count(t->written);
+    TValue names;
+    sethvalue(L, &names, t->written);
+    push_value(L, &names); /* the table itself: the prelude only reads it */
+    if (!any_null_now(t)) return 1;
+    lua_newtable(L);
+    for (unsigned i = 0; i < n; i++) {
+      if (!null_now(t, i)) continue;
+      push_value(L, &t->written->array[i]);
+      lua_pushboolean(L, 1);
+      lua_rawset(L, -3);
+    }
+    return 2;
+  }
   if (!lua_getmetatable(L, 1)) return 0;
   if (lua_getfield(L, -1, "__keys") != LUA_TTABLE) return 0;
   return 1;
@@ -1245,8 +1419,12 @@ static int l_host(lua_State *L) {
 
   buf_t b = {0};
   walk_t w = {.L = L, .b = &b};
+  /* A table given is inputs or options, but for the value of a store and
+   * the one to answer for a missing key. */
+  int value = strcmp(op, "store.put") == 0 || strcmp(op, "store.get") == 0 ? 4 : 0;
   buf_byte(&b, '[');
   for (int i = 2; i <= n; i++) {
+    w.omit = i == value ? 0 : NOT_GIVEN;
     if (i > 2) buf_byte(&b, ',');
     int top = lua_gettop(L);
     int status = walk(&w, i, 0);
@@ -1773,6 +1951,10 @@ static void open_libs(lua_State *L) {
     lua_setfield(L, LUA_REGISTRYINDEX, *k);
   }
 
+  push_reg(L, K_OMIT);
+  alt_omit = lua_topointer(L, -1);
+  lua_pop(L, 1);
+
   /* What the prelude builds the API from. */
   static const luaL_Reg fns[] = {{"pairs", l_pairs},
                                  {"obj", l_obj},
@@ -2036,6 +2218,7 @@ ALTERNERA_EXPORT("alternera_preinit") void alternera_preinit(void) {
   lua_settop(L, 0);
   lua_gc(L, LUA_GCCOLLECT);
   alt_preinitialising = 0;
+  alternera_written_tables = 1; /* in scripts, not in the prelude */
   clear_stack();
 }
 
