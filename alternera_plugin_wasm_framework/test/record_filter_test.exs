@@ -12,8 +12,6 @@ defmodule Alternera.PluginWasmFramework.RecordFilterTest do
   alias Alternera.PluginWasmFramework.Language
   alias Alternera.PluginWasmFramework.RecordFilter
   alias Alternera.PluginWasmFramework.Runtime
-  alias Alternera.PluginWasmFramework.Runtime.Port.Compiler
-  alias Alternera.PluginWasmFramework.Runtime.Port.Pool
   alias Alternera.PluginWasmFramework.StreamReader
   alias Alternera.PluginWasmFramework.TestLanguage
 
@@ -170,6 +168,9 @@ defmodule Alternera.PluginWasmFramework.RecordFilterTest do
   end
 
   if Runtime.impl() == Runtime.Port do
+    alias Alternera.PluginWasmFramework.Runtime.Port.Compiler
+    alias Alternera.PluginWasmFramework.Runtime.Port.Pool
+
     defp in_batch(source) do
       test = self()
       state = filter(source, %{time_left_ms: 20_000})
