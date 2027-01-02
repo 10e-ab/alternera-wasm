@@ -30,6 +30,9 @@
  *       array of {"line": n, "message": "..."} (empty when it compiles;
  *       line is null for a problem of the whole source). A guest with
  *       nothing to check answers alternera_no_problems().
+ *   int64_t alternera_records(int32_t ptr, int32_t len)  optional: one batch
+ *       of a streamed JSON array, for a language with a Stream mode, written
+ *       on alternera_records.h, which has its frames.
  *   int32_t alternera_allocation_refused(void)  optional: after a trap the
  *       proxy calls it, and 1 (an allocation was refused during the call)
  *       makes the call end as memory_limit instead of a trap. For a guest

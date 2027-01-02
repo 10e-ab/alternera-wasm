@@ -46,6 +46,18 @@ defmodule Alternera.Plugins.Lua54.Editor do
         It reads <code>req</code>: <code>req.body</code>, <code>req.headers</code>, <code>req.query</code>, <code>req.path</code>, <code>req.method</code>, <code>req.path_params</code>.
       </p>
       <p>
+        In <strong>Stream</strong>
+        mode the script defines <code>each(item)</code>, called for every element of a JSON array as the body arrives; what it returns goes out in the element's place, and
+        <code>nil</code>
+        leaves it out. <code>{"stream { from = \"$.data.rows\", as = \"lines\" }"}</code>
+        at its top names an array inside the body, and <code>head(h)</code>
+        and <code>tail(t, stats)</code>
+        get the keys before and after it. The script starts again with every part of the body, so nothing
+        <code>each</code>
+        changes outside itself lasts: count with <code>stats.records</code>
+        in <code>tail</code>.
+      </p>
+      <p>
         Also <code>vars</code>, <code>steps</code>, <code>input</code>, <code>context</code>,
         <code>err</code>
         in a catch, <code>outputs.name = value</code>

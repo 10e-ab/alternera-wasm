@@ -27,6 +27,7 @@
  */
 #define ALTERNERA_GUEST_IMPLEMENTATION
 #include "alternera_guest.h"
+#include "alternera_records.h"
 
 #include <errno.h>
 #include <math.h>
@@ -1263,7 +1264,8 @@ static int l_host(lua_State *L) {
   }
 
   alternera_bytes answer, type, message;
-  int status = alternera_host(op, op_len, b.p, b.n, &answer, &type, &message);
+  /* In a record script's setup the answer may come from the setup log. */
+  int status = alternera_setup_host(op, op_len, b.p, b.n, &answer, &type, &message);
   buf_free(&b);
   if (status == ALTERNERA_HOST_REFUSED) {
     lua_pushliteral(L, "not enough memory");
@@ -1375,26 +1377,44 @@ static void push_iso(lua_State *L, int64_t us, int precision) {
  * is 0 while the module is pre-initialised, so no build's time is in the
  * snapshot and two builds give the same bytes; the C library's `clock`
  * (wasi-emulated-process-clocks) reads the time when the module starts,
- * which would be the build's. */
+ * which would be the build's. In a record script's setup both come from
+ * its log: `math.randomseed()` and a sort there end the same in each batch. */
 static int alt_preinitialising = 0;
 
 time_t time(time_t *out) {
   struct timespec ts = {0};
-  if (!alt_preinitialising) clock_gettime(CLOCK_REALTIME, &ts);
-  if (out) *out = ts.tv_sec;
-  return ts.tv_sec;
+  if (!alt_preinitialising && !alternera_setup_replaying()) clock_gettime(CLOCK_REALTIME, &ts);
+  int64_t seconds = ts.tv_sec;
+  alternera_setup_value(&seconds, sizeof seconds);
+  if (out) *out = seconds;
+  return seconds;
 }
 
 clock_t clock(void) {
   struct timespec ts = {0};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (clock_t)(ts.tv_sec * CLOCKS_PER_SEC + ts.tv_nsec / (1000000000 / CLOCKS_PER_SEC));
+  if (!alternera_setup_replaying()) clock_gettime(CLOCK_MONOTONIC, &ts);
+  int64_t ticks = (int64_t)ts.tv_sec * CLOCKS_PER_SEC + ts.tv_nsec / (1000000000 / CLOCKS_PER_SEC);
+  alternera_setup_value(&ticks, sizeof ticks);
+  return (clock_t)ticks;
 }
 
+/* The clock and the random source, through a record script's setup log
+ * (alternera_records.h); outside its setup, as they are. */
 static int64_t now_us(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_REALTIME, &ts);
-  return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+  int64_t us = 0;
+  if (!alternera_setup_replaying()) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    us = (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+  }
+  alternera_setup_value(&us, sizeof us);
+  return us;
+}
+
+static int entropy(void *out, size_t n) {
+  if (!alternera_setup_replaying() && getentropy(out, n) != 0) return -1;
+  alternera_setup_value(out, n);
+  return 0;
 }
 
 /* now([format]): "2026-10-23T18:50:03Z", or Unix milliseconds ("ms") or
@@ -1529,7 +1549,7 @@ static int l_time_add(lua_State *L) {
 /* uuid(): a random UUID, version 4. */
 static int l_uuid(lua_State *L) {
   unsigned char b[16];
-  if (getentropy(b, sizeof b) != 0) return script_raise(L, "uuid: no random source");
+  if (entropy(b, sizeof b) != 0) return script_raise(L, "uuid: no random source");
   b[6] = (b[6] & 0x0f) | 0x40;
   b[8] = (b[8] & 0x3f) | 0x80;
   char out[37];
@@ -1623,6 +1643,96 @@ static void through_all(lua_State *L, int t, int depth, int globals) {
 /* The state                                                              */
 /* ===================================================================== */
 
+/* ===================================================================== */
+/* Records: a Stream script's batch (alternera_records.h)                 */
+/* ===================================================================== */
+
+/* Per call: math.random from fresh entropy. */
+static void alt_begin(void) {
+  lua_State *L = alt_L;
+  int64_t seed[2] = {0, 0};
+  if (entropy(seed, sizeof seed) != 0) {
+    seed[0] = now_us();
+    seed[1] = seed[0] ^ 0x5851f42d4c957f2dLL;
+  }
+  push_reg(L, K_RANDOMSEED);
+  lua_pushinteger(L, (lua_Integer)seed[0]);
+  lua_pushinteger(L, (lua_Integer)seed[1]);
+  lua_call(L, 2, 0);
+}
+
+/* The batch being run: its text, what is left of it, and what came of it. */
+static struct {
+  const char *at, *end;
+  int started, flags;
+  uint32_t records, left_out;
+  buf_t out;
+} batch;
+
+/* __setup_done(): the setup ends; what follows is the batch's own, with
+ * random numbers of its own. */
+static int l_setup_done(lua_State *L) {
+  switch (alternera_setup_end()) {
+    case ALTERNERA_SETUP_TOO_LARGE:
+      return script_raise(L,
+                          "what the script reads at its top level and in head (stores, variables) "
+                          "is over %d KB in all, and is needed again for every part of the body: "
+                          "read less there, or read it in each",
+                          ALTERNERA_SETUP_LOG_MAX / 1024);
+    case ALTERNERA_SETUP_DIVERGED:
+      return script_raise(L,
+                          "the script's top level and head run again for every part of the body, "
+                          "and did not read the same values in the same order this time");
+  }
+  alt_begin();
+  return 0;
+}
+
+/* __batch(each, omit): every whole element of the text through `each`, what
+ * it returned written to the batch's output. Nothing, or why what it
+ * returned cannot be written. */
+static int l_batch(lua_State *L) {
+  int omit = (int)lua_tointeger(L, 2);
+  for (;;) {
+    lua_settop(L, 1);
+    alternera_bytes element;
+    int closed = 0;
+    int got = batch.flags & ALTERNERA_ARRAY_CLOSED
+                  ? ALTERNERA_CUT
+                  : alternera_next_element(&batch.at, batch.end, batch.started, &element, &closed);
+    if (closed) batch.flags |= ALTERNERA_ARRAY_CLOSED;
+    if (got == ALTERNERA_BAD_ARRAY) batch.flags |= ALTERNERA_NOT_AN_ARRAY;
+    if (got != ALTERNERA_ELEMENT) return 0;
+    batch.started = 1;
+
+    lua_pushvalue(L, 1);
+    char err[160];
+    if (from_json(L, element.ptr, element.len, err, sizeof err)) {
+      batch.flags |= ALTERNERA_NOT_AN_ELEMENT;
+      return 0;
+    }
+    lua_call(L, 1, 1);
+    batch.records++;
+    if (lua_isnil(L, -1)) {
+      batch.left_out++;
+      continue;
+    }
+    size_t mark = batch.out.n;
+    if (mark) buf_byte(&batch.out, ',');
+    walk_t w = {.L = L, .b = &batch.out, .omit = omit};
+    int status = walk(&w, lua_gettop(L), 0);
+    if (batch.out.failed) {
+      lua_pushliteral(L, "not enough memory");
+      return lua_error(L);
+    }
+    if (status) {
+      lua_pushstring(L, w.err);
+      return 1;
+    }
+    if (dropped(&w, mark, OMIT_NULL_ELEMENTS)) batch.left_out++;
+  }
+}
+
 static void open_libs(lua_State *L) {
   static const luaL_Reg libs[] = {{LUA_GNAME, luaopen_base},       {LUA_TABLIBNAME, luaopen_table},
                                   {LUA_STRLIBNAME, luaopen_string}, {LUA_MATHLIBNAME, luaopen_math},
@@ -1679,6 +1789,8 @@ static void open_libs(lua_State *L) {
                                  {"__now", l_now},
                                  {"__uuid", l_uuid},
                                  {"__time_add", l_time_add},
+                                 {"__setup_done", l_setup_done},
+                                 {"__batch", l_batch},
                                  {NULL, NULL}};
   lua_pushglobaltable(L);
   luaL_setfuncs(L, fns, 0);
@@ -1927,20 +2039,6 @@ ALTERNERA_EXPORT("alternera_preinit") void alternera_preinit(void) {
   clear_stack();
 }
 
-/* Per call: math.random from fresh entropy. */
-static void alt_begin(void) {
-  lua_State *L = alt_L;
-  int64_t seed[2] = {0, 0};
-  if (getentropy(seed, sizeof seed) != 0) {
-    seed[0] = now_us();
-    seed[1] = seed[0] ^ 0x5851f42d4c957f2dLL;
-  }
-  push_reg(L, K_RANDOMSEED);
-  lua_pushinteger(L, (lua_Integer)seed[0]);
-  lua_pushinteger(L, (lua_Integer)seed[1]);
-  lua_call(L, 2, 0);
-}
-
 static int64_t alt_script_error(const char *message, const char *line) {
   return alternera_reply(ALTERNERA_SCRIPT_ERROR, 0, alternera_str(message), alternera_str(line),
                          alternera_none, alternera_none);
@@ -1977,6 +2075,53 @@ static void keep_script(lua_State *L, int chunk, alternera_bytes source) {
   lua_setfield(L, LUA_REGISTRYINDEX, K_SCRIPT);
 }
 
+/* The script compiled, pushed; 0, or -1 with the reply that says why not. */
+static int load_script(lua_State *L, alternera_bytes source, int64_t *failed) {
+  if (script_source && script_len == source.len &&
+      memcmp(script_source, source.ptr, script_len) == 0) {
+    push_reg(L, K_SCRIPT);
+    return 0;
+  }
+  int loaded = luaL_loadbufferx(L, source.ptr ? source.ptr : "", source.len, "=script", "t");
+  if (loaded != LUA_OK) {
+    if (loaded == LUA_ERRMEM) alternera_note_refused();
+    int line;
+    const char *rest;
+    split_position(lua_tostring(L, -1), &line, &rest);
+    char number[16] = "";
+    if (line > 0) snprintf(number, sizeof number, "%d", line);
+    *failed = alt_script_error(rest, number);
+    return -1;
+  }
+  keep_script(L, lua_gettop(L), source);
+  return 0;
+}
+
+/* Calls the prelude's entry point below its `args` arguments; the reply's
+ * six values are on the stack from *base + 1. 0, or -1 with the reply. */
+static int call_api(lua_State *L, int args, int *base, int64_t *failed) {
+  int status = lua_pcall(L, args, 6, 0);
+  if (status != LUA_OK) {
+    if (status == LUA_ERRMEM) alternera_note_refused();
+    const char *message = lua_tostring(L, -1);
+    *failed = alt_script_error(message ? message : "the script's result could not be read", "");
+    return -1;
+  }
+  *base = lua_gettop(L) - 6;
+  return 0;
+}
+
+static int64_t api_reply(lua_State *L, int base) {
+  int status = (int)lua_tointeger(L, base + 1);
+  int flags = (int)lua_tointeger(L, base + 2);
+  return alternera_reply(status, flags, field(L, base + 3), field(L, base + 4),
+                         field(L, base + 5), field(L, base + 6));
+}
+
+static void push_bytes(lua_State *L, alternera_bytes b) {
+  lua_pushlstring(L, b.ptr ? b.ptr : "", b.len);
+}
+
 static int64_t run_script(int32_t ptr, int32_t len) {
   lua_State *L = alt_L;
   alt_begin();
@@ -1986,45 +2131,68 @@ static int64_t run_script(int32_t ptr, int32_t len) {
     return alt_script_error("bad request frame", "");
 
   lua_settop(L, 0);
-  int same = script_source && script_len == request.source.len &&
-             memcmp(script_source, request.source.ptr, script_len) == 0;
-  int loaded = LUA_OK;
-  if (same)
-    push_reg(L, K_SCRIPT);
-  else
-    loaded = luaL_loadbufferx(L, request.source.ptr ? request.source.ptr : "",
-                              request.source.len, "=script", "t");
-  if (loaded != LUA_OK) {
-    if (loaded == LUA_ERRMEM) alternera_note_refused();
-    int line;
-    const char *rest;
-    split_position(lua_tostring(L, -1), &line, &rest);
-    char number[16] = "";
-    if (line > 0) snprintf(number, sizeof number, "%d", line);
-    return alt_script_error(rest, number);
-  }
+  int64_t failed;
+  int base;
+  if (load_script(L, request.source, &failed)) return failed;
   int chunk = lua_gettop(L);
-  if (!same) keep_script(L, chunk, request.source);
 
   push_reg(L, K_API);
   lua_getfield(L, -1, "run");
   lua_pushvalue(L, chunk);
-  lua_pushlstring(L, request.env.ptr ? request.env.ptr : "", request.env.len);
-  int status = lua_pcall(L, 2, 6, 0);
-  if (status != LUA_OK) {
-    if (status == LUA_ERRMEM) alternera_note_refused();
-    const char *message = lua_tostring(L, -1);
-    return alt_script_error(message ? message : "the script's result could not be read", "");
-  }
-  int base = lua_gettop(L) - 6;
-  int rstatus = (int)lua_tointeger(L, base + 1);
-  int flags = (int)lua_tointeger(L, base + 2);
-  return alternera_reply(rstatus, flags, field(L, base + 3), field(L, base + 4),
-                         field(L, base + 5), field(L, base + 6));
+  push_bytes(L, request.env);
+  if (call_api(L, 2, &base, &failed)) return failed;
+  return api_reply(L, base);
 }
 
 ALTERNERA_EXPORT("alternera_run") int64_t alternera_run(int32_t ptr, int32_t len) {
   int64_t reply = run_script(ptr, len);
+  last_request = (void *)(uintptr_t)ptr;
+  last_reply = (void *)(uintptr_t)((uint64_t)reply >> 32);
+  return reply;
+}
+
+static int64_t run_batch(int32_t ptr, int32_t len) {
+  lua_State *L = alt_L;
+  alternera_records_request request;
+  if (alternera_parse_records((const char *)(uintptr_t)ptr, (size_t)len, &request) != 0)
+    return alt_script_error("bad records frame", "");
+
+  batch.at = request.text.ptr;
+  batch.end = request.text.ptr + request.text.len;
+  batch.started = request.started;
+  batch.flags = 0;
+  batch.records = batch.left_out = 0;
+  alternera_setup_begin(&request);
+  alt_begin();
+
+  lua_settop(L, 0);
+  int64_t failed;
+  int base;
+  if (load_script(L, request.source, &failed)) return failed;
+  int chunk = lua_gettop(L);
+
+  push_reg(L, K_API);
+  lua_getfield(L, -1, "records");
+  lua_pushvalue(L, chunk);
+  push_bytes(L, request.env);
+  lua_pushinteger(L, request.phase);
+  push_bytes(L, request.head);
+  push_bytes(L, request.tail);
+  push_bytes(L, request.stats);
+  if (call_api(L, 6, &base, &failed)) return failed;
+  if (lua_tointeger(L, base + 1) != ALTERNERA_BATCH) return api_reply(L, base);
+
+  alternera_bytes out = {batch.out.p, batch.out.n};
+  if (request.phase != ALTERNERA_PHASE_EACH) out = field(L, base + 3);
+  return alternera_batch_reply(batch.flags, out, (size_t)(batch.at - request.text.ptr),
+                               batch.records, batch.left_out);
+}
+
+ALTERNERA_EXPORT("alternera_records") int64_t alternera_records(int32_t ptr, int32_t len) {
+  int64_t reply = run_batch(ptr, len);
+  buf_free(&batch.out);
+  memset(&batch, 0, sizeof batch);
+  alternera_records_free();
   last_request = (void *)(uintptr_t)ptr;
   last_reply = (void *)(uintptr_t)((uint64_t)reply >> 32);
   return reply;

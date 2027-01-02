@@ -3,7 +3,7 @@ title: Lua 5.4
 section: Pipeline plugins
 order: 22
 summary: Run a Lua 5.4 script on the request or response body.
-verified: "0.9.3"
+verified: "0.9.9"
 ---
 
 A **Lua 5.4** step runs a script written in Lua 5.4 that reads the
@@ -26,9 +26,9 @@ Add one to a pipeline from [**Pipelines**](app:/pipelines).
 
 ## Choosing Lua 5.4 or Script
 
-Pick **Script** for most transforms: it streams large JSON arrays
-record by record, works out from its text which bodies it needs, reads
-a large JSON body a part at a time, and offers XML and dates. Pick
+Pick **Script** for most transforms: it works out from its text which
+bodies it needs, reads a large JSON body a part at a time, and offers XML
+and dates. Pick
 **Lua 5.4** when a script is written for Lua 5.4, or needs what Script's
 Lua 5.3 lacks: `goto`, the `\z` escape, a script that relies on how
 Lua 5.4 writes a number or on 64-bit integer wrap. A [JavaScript](plugin-javascript.md)
@@ -47,8 +47,11 @@ What differs from Script:
 - A script over its memory limit fails with `memory_limit`, not
   `script_error`.
 - `log(...)` writes to the proxy's log.
-- There is no record mode (`each`, `stream`), and the editor does not
-  rename variables or check the names a script writes to `outputs`.
+- Stream mode takes JSON arrays only, not XML records, and what the
+  script reads before the first element is at most 1 MiB (see
+  [Stream](#stream)).
+- The editor does not rename variables or check the names a script writes
+  to `outputs`.
 
 ## The source
 
@@ -102,19 +105,89 @@ script first reads `req.body` or `res.body`, not before.
 
 ## The body
 
-At the top of the configuration, **Full body** or **Head only**:
+At the top of the configuration, **Full body**, **Stream** or **Head
+only**:
 
 - **Full body** (the default): the step holds its side's body, up to
   the tenant's limit, and the script reads it.
+- **Stream**: the script's `each(item)` is called for every element of a
+  JSON array as the body arrives, and the body is never held whole.
 - **Head only**: the step runs on the head, before the body arrives,
   and holds none; `req.body` (or `res.body`) is `nil`. Use it for a
   script that reads headers or variables and sets a header or a
   variable. A Head only step whose target is the whole body still
   replaces it, without having read it.
 
-Lua 5.4 does not stream: a script that only maps the records of a
-large array still holds the whole body. Use Script's Stream mode for
-that.
+Switching between them keeps a script that fits the mode picked. One that
+does not is replaced by a generated script, after asking when it is your
+own.
+
+### Stream
+
+```lua
+stream { from = "$.data.rows", as = "lines" }
+
+function head(h)
+  h.source = "orders"
+  return h
+end
+
+function each(item)
+  if item.cancelled then return nil end
+  return obj("id", item.Id, "total", item.Total)
+end
+
+function tail(t, stats)
+  t.count = stats.records - stats.dropped
+  return t
+end
+```
+
+The script is written as for [Script's Stream
+mode](plugin-script.md#a-script-per-record):
+
+- `each(item)` gets one element, decoded, and returns what is sent in its
+  place; `nil` leaves it out.
+- `stream { … }` says where the array is, and its values are written out,
+  since the step reads the line before the body arrives, outside any
+  function or block. `from` is a path
+  of object keys, or `"$"` for a body that is the array (as without the
+  line). `as` sends the array under another name, `as = "$"` the array
+  alone. `omit_nulls` and `omit_empty` leave things out of what the
+  functions return, as [`json.encode`](#json) does.
+- `head(h)` gets the keys before an array inside the body and `tail(t,
+  stats, h)` those after it, with `stats.records`, `stats.dropped` and, as
+  a third parameter, `head`'s keys as they came. What they return is sent
+  in their place. Without the function those keys are left out.
+
+The editor shows what becomes of each part of the body under the source.
+A body without the array passes unchanged and the step is skipped. One
+that stops being valid JSON part way fails the step with
+`malformed_body`; what was sent by then cannot be taken back, so the
+client gets a body cut short.
+
+Three things follow from how the body is read, a part at a time:
+
+- **Nothing `each` changes outside itself lasts.** The script starts again
+  with every part of the body: a counter or a table of seen ids that
+  `each` adds to is back at its start in the next part, and where a part
+  ends depends on how the body arrived. Use `stats` in `tail` for counts
+  and a store for anything else.
+- **The top level and `head` count as run once.** They run again with
+  every part, but get the same time, random values and store answers each
+  time, and a store write in them happens once. A script that does not
+  ask for the same things in the same order each time fails with
+  `script_error`.
+- **What they read is small.** The headers and variables a script gets,
+  the keys before the array when there is a `head`, and what the top level
+  and `head` read from stores are at most 1 MiB in all. Over it the step
+  fails and says what took the room. Read a large value in `each`, or use
+  Full body.
+
+One element is at most 16 MiB, and so are the keys before the array and
+those after it. The step's time limit is each part's, and the whole body
+has the tenant's read timeout. A Stream script has no `req.body` (or
+`res.body`), calls no pipeline, and writes only the body it streams.
 
 ## Memory limit
 
@@ -126,7 +199,13 @@ Each run may use a bounded amount of memory, set under **Memory limit**:
   bodies vary widely in size. It starts at 12 ×, about what a script
   that decodes a JSON body and encodes it again needs.
 
-Body × needs **Full body**: choosing **Head only** sets the limit back
+In **Stream** the limit is for one part of the body, not for the body, so
+4 MiB is enough for a body of any size made of ordinary elements. A part is
+at most 64 KiB, or longer when one element is, or the keys before the array
+and what the script read at its top. Raise the limit for elements over
+about 150 KB or for large keys before the array.
+
+Body × needs a body: choosing **Head only** sets the limit back
 to Flat 4 MiB. Body × gives at least 8 MiB. Either way the limit is at most what the
 node allows per call (128 MiB unless the operator changed it); the
 editor says which. A run that needs more fails with `memory_limit`,

@@ -30,7 +30,9 @@ defmodule Alternera.PluginWasmFramework.Language do
   `Application.app_dir/2` asks the node's one code server.
 
   The plugin declares `directional: true, stoppable: true, run_in_task:
-  true, body_handles: true` and no `streams:`. One whose module ships with
+  true, body_handles: true`. One with a Stream mode (`stream:`, a reader of
+  its `stream` line, in its `%Language{}`) also declares `streams: true`
+  and hands `stream_hold/1` to `stream_hold/1` here. One whose module ships with
   it also declares `inline: true` and hands `inline?/1` to `inline?/1`
   here, so its step runs in the process that runs the phase, without a
   task, unless its script names `pipeline`. It also implements
@@ -100,6 +102,12 @@ defmodule Alternera.PluginWasmFramework.Language do
       case; off, the step runs on the head and holds no body (unless its
       target is its own whole body, which it then replaces without having
       read it);
+    * `mode`, for a language with a Stream mode: `full_body`, or `stream`
+      for a script whose `each` gets the elements of an array of the body
+      as it arrives (`PluginWasmFramework.StreamScript`); absent, the
+      source's. A Stream step writes the body it streams and nothing else,
+      and its memory limit holds for one batch of elements
+      (`PluginWasmFramework.RecordFilter`);
     * `memory_limit`: `PluginWasmFramework.MemoryLimit`.
 
   A step's time limit is not a setting here, as it is not in Script: the
@@ -214,7 +222,9 @@ defmodule Alternera.PluginWasmFramework.Language do
   alias Alternera.PluginWasmFramework.LogText
   alias Alternera.PluginWasmFramework.MemoryLimit
   alias Alternera.PluginWasmFramework.Modules
+  alias Alternera.PluginWasmFramework.RecordFilter
   alias Alternera.PluginWasmFramework.Runtime
+  alias Alternera.PluginWasmFramework.StreamScript
   alias Alternera.PluginWasmFramework.UploadedModules
   alias Alternera.PluginWasmFramework.Uses
 
@@ -229,6 +239,7 @@ defmodule Alternera.PluginWasmFramework.Language do
     step_module?: false,
     help: nil,
     format_worker: nil,
+    stream: nil,
     body_factor: 8
   ]
 
@@ -248,6 +259,9 @@ defmodule Alternera.PluginWasmFramework.Language do
     * `format_worker`: the static path of the Web Worker the Format
       button formats the source with (`"/assets/js/js_format_worker.js"`);
       nil, no Format button;
+    * `stream`: the reader of a Stream script (`t:StreamScript.reader/0`)
+      and the source such a step starts with on each side, for a language
+      whose module has `alternera_records`; nil, no Stream mode;
     * `step_module?`: true for a step whose module the user uploads into
       the step (`module_path` nil): see "A module uploaded into the step";
     * `body_factor`: the multiple of the body a Body × memory limit
@@ -265,6 +279,12 @@ defmodule Alternera.PluginWasmFramework.Language do
           editor: Alternera.Plugin.editor(),
           help: (map() -> Phoenix.LiveView.Rendered.t()) | nil,
           format_worker: String.t() | nil,
+          stream:
+            %{
+              reader: StreamScript.reader(),
+              starter: %{request: String.t(), response: String.t()}
+            }
+            | nil,
           body_factor: pos_integer()
         }
 
@@ -378,7 +398,10 @@ defmodule Alternera.PluginWasmFramework.Language do
          {:ok, memory} <- memory(values["memory_limit"], values["reads_body"], lang.body_factor),
          {:ok, target, rows} <- targets(cast),
          {:ok, step_module} <- step_module(lang, values, check?),
-         {:ok, source} <- source(lang, values["source"], check?, step_module) do
+         {:ok, source} <- source(lang, values["source"], check?, step_module),
+         mode = StreamScript.mode(reader(lang), values["mode"], source),
+         :ok <- full_body(mode, lang, source),
+         {:ok, stream} <- stream(mode, lang, source, cast, {target, rows}) do
       {:ok,
        %{
          step_module: step_module,
@@ -391,10 +414,54 @@ defmodule Alternera.PluginWasmFramework.Language do
              (Map.has_key?(settings, "target") or Map.has_key?(settings, "targets")),
          outputs: rows,
          reads_body: values["reads_body"],
+         mode: mode,
+         stream: stream,
          memory: memory
        }}
     end
   end
+
+  @doc "The language's reader of a Stream script, nil for one without a Stream mode."
+  @spec reader(t()) :: StreamScript.reader() | nil
+  def reader(%__MODULE__{stream: nil}), do: nil
+  def reader(%__MODULE__{stream: %{reader: reader}}), do: reader
+
+  # A Full body script that is a Stream script by mistake: it would run
+  # once, define functions nobody calls and return nothing.
+  defp full_body(:full_body, lang, source) when is_binary(source) do
+    with {:error, message} <- StreamScript.full_body(reader(lang), source),
+         do: refused(["source"], message)
+  end
+
+  defp full_body(_mode, _lang, _source), do: :ok
+
+  # What a Stream step reads of its script before the body arrives; nil for
+  # a Full body step, and for one without a source, which does nothing. A
+  # stream replaces the body it reads and writes nowhere else.
+  defp stream(:stream, lang, source, cast, {target, rows}) when is_binary(source) do
+    cond do
+      cast.values["reads_body"] == false ->
+        refused(
+          ["reads_body"],
+          "a Stream script gets its body as it arrives: leave reads_body out, or switch to Full body"
+        )
+
+      rows != [] ->
+        refused(["targets"], "a Stream script (each) cannot write outputs rows")
+
+      target != own_location(cast.side) ->
+        refused(
+          ["targets"],
+          "a stream replaces the body it streams: switch to Full body to write elsewhere"
+        )
+
+      true ->
+        with {:error, message} <- StreamScript.read(reader(lang), source, cast.side),
+             do: refused(["source"], message)
+    end
+  end
+
+  defp stream(_mode, _lang, _source, _cast, _targets), do: {:ok, nil}
 
   defp memory(setting, reads_body?, body_factor) do
     case MemoryLimit.parse(setting, reads_body?, body_factor) do
@@ -645,8 +712,10 @@ defmodule Alternera.PluginWasmFramework.Language do
 
   @doc "The settings a new step starts with on `side`: the language's starter."
   @spec initial_settings(t(), :request | :response) :: map()
-  def initial_settings(%__MODULE__{starter: starter}, side),
-    do: %{"source" => Map.fetch!(starter, side), "reads_body" => true}
+  def initial_settings(%__MODULE__{starter: starter} = lang, side) do
+    settings = %{"source" => Map.fetch!(starter, side), "reads_body" => true}
+    if lang.stream, do: Map.put(settings, "mode", "full_body"), else: settings
+  end
 
   @doc """
   The stored files a step's settings pin
@@ -705,7 +774,23 @@ defmodule Alternera.PluginWasmFramework.Language do
         outputs(),
         "The returned value goes to one place at most (a Result row); outputs rows each take a name the script sets in its outputs."
       )
-    ] ++ module_fields(lang)
+    ] ++ mode_field(lang) ++ module_fields(lang)
+  end
+
+  defp mode_field(%__MODULE__{stream: nil}), do: []
+
+  defp mode_field(_lang) do
+    [
+      %{
+        key: "mode",
+        configurable: false,
+        type: :enum,
+        values: ["stream", "full_body"],
+        required: false,
+        description:
+          "`stream`: the script's `each` is called per element of an array of the body as it arrives, so the body is never held whole; `full_body`: the script runs once. Absent, the source's: `stream` when it defines `each`. A source that does not match its mode is refused."
+      }
+    ]
   end
 
   defp module_fields(%__MODULE__{step_module?: false}), do: []
@@ -767,8 +852,20 @@ defmodule Alternera.PluginWasmFramework.Language do
       :others
     ]
 
-  def raises(_lang, _settings),
+  def raises(%__MODULE__{stream: nil}, _settings),
     do: ["script_error", "timeout", "memory_limit", "invalid_result", "body_too_large", :others]
+
+  # `malformed_body`: a body that stops being the array a Stream script reads.
+  def raises(_lang, _settings),
+    do: [
+      "script_error",
+      "timeout",
+      "memory_limit",
+      "invalid_result",
+      "body_too_large",
+      "malformed_body",
+      :others
+    ]
 
   @doc "As Script: a step that names no place, or whose To rows write the response, makes one."
   @spec produces_response?(map()) :: boolean()
@@ -1024,12 +1121,33 @@ defmodule Alternera.PluginWasmFramework.Language do
   def inline?(_opts), do: true
 
   @doc """
+  Why a step with these prepared settings holds its body, or nil for a
+  Stream step: a streaming plugin's own `stream_hold/1`
+  (`Alternera.Plugin.CallAdapter`).
+  """
+  @spec stream_hold(map()) :: String.t() | nil
+  def stream_hold(%{stream: %{}}), do: nil
+  def stream_hold(_opts), do: "Full body mode: the script runs on the whole body"
+
+  @doc """
   Runs the step once (`c:Alternera.Plugin.call/3`). `context` may carry
   `:runtime_limits` (`%{timeout_ms:, memory_bytes:}`) to replace the
-  call's limits, for a test.
+  call's limits, for a test. A Stream step answers the filter its body goes
+  through instead (`PluginWasmFramework.RecordFilter`), held or not: a held
+  body is fed to it in pieces too.
   """
   @spec call(t(), Inputs.t(), map(), map()) :: term()
   def call(_lang, _inputs, %{source: nil}, _context), do: {:skip, :no_script}
+
+  def call(%__MODULE__{} = lang, inputs, %{stream: %{}} = opts, context) do
+    if Map.get(context, :phase) == own_phase(opts.direction) do
+      with {:ok, json} <- stream_env(opts, context, Inputs.view(inputs)),
+           {:ok, state} <- RecordFilter.new(lang, opts, context, json),
+           do: {:stream, [], {RecordFilter, state}, []}
+    else
+      {:skip, :no_body}
+    end
+  end
 
   def call(%__MODULE__{} = lang, inputs, opts, context) do
     # Every wait on the way to the guest comes out of the step's time.
@@ -1083,63 +1201,169 @@ defmodule Alternera.PluginWasmFramework.Language do
 
     with {:ok, module, uses} <- module(lang, opts, less_time(context, called_at)),
          {:ok, frame} <- frame(opts, context, view, body, mode) do
-      case Host.claim_held_bytes(IO.iodata_length(frame) + body_bytes, 1) do
-        {:ok, claim} ->
-          try do
-            # The module again, should its compiled form be gone, waited for
-            # within what is left of the step's time by then.
-            again = fn -> module_again(lang, opts, less_time(context, called_at)) end
-            # After the waits for the body, a module compiled on a miss and
-            # room in the budget: the guest gets what they left.
-            context = less_time(context, called_at)
-            limits = limits(opts, context, body_bytes)
-            started = System.monotonic_time(:microsecond)
-            host = host(opts, context, body, limits, mode, uses)
-            # An enclosing language step's host time so far (this step runs
-            # inside one of its host calls) is its own: set aside and given
-            # back after this run.
-            outer_host_us = take_host_us()
+      call = %{
+        export: "alternera_run",
+        frame: frame,
+        body: body,
+        body_bytes: body_bytes,
+        mode: mode,
+        called_at: called_at,
+        module: module,
+        uses: uses,
+        carried: %{}
+      }
 
-            {{result, stats, state}, host_us} =
-              try do
-                {Modules.call(module, again, "alternera_run", frame, limits, host),
-                 take_host_us()}
-              after
-                # By the run's first state: a runtime that raised lost its last.
-                HostCalls.close(host.state)
-                # Nothing of it stays in the process when the runtime raised.
-                take_host_us()
-                put_host_us(outer_host_us)
-              end
+      in_guest(lang, opts, context, call, fn result, state, run ->
+        run =
+          Map.merge(run, %{
+            target: target,
+            whole_body?: whole_body?,
+            body: HostCalls.held_body(state, side(opts.direction)) || body,
+            mode: mode
+          })
 
-            elapsed = System.monotonic_time(:microsecond) - started
-            note_guest_time(stats, elapsed, host_us)
-
-            result
-            |> settle(lang, opts, context, state, %{
-              target: target,
-              whole_body?: whole_body?,
-              body: HostCalls.held_body(state, side(opts.direction)) || body,
-              mode: mode,
-              limits: limits,
-              stats: stats,
-              elapsed: elapsed
-            })
-            |> after_calls(state)
-          after
-            Host.release_held_bytes(claim)
-          end
-
-        {:error, kind, message} ->
-          claim_refused(kind, message, context)
-      end
+        result |> settle(lang, opts, context, state, run) |> after_calls(state)
+      end)
     else
-      {:failure, failure} ->
-        failure
+      no_module -> not_run(no_module, lang, context)
+    end
+  end
 
-      {:error, message} when is_binary(message) ->
-        warn(lang, context, "could not run: #{message}")
-        {:error, :script_error, "the #{lang.name} module could not run the script: #{message}"}
+  defp not_run({:failure, failure}, _lang, _context), do: failure
+
+  defp not_run({:error, message}, lang, context) when is_binary(message) do
+    warn(lang, context, "could not run: #{message}")
+    {:error, :script_error, "the #{lang.name} module could not run the script: #{message}"}
+  end
+
+  # One call of the module's `call.export`, with what it brings claimed
+  # against the held-bytes budget until `settle` has made the step's result
+  # of it, given the runtime's result, the host state after it and what the
+  # run came to.
+  defp in_guest(lang, opts, context, call, settle) do
+    case Host.claim_held_bytes(IO.iodata_length(call.frame) + claimed_body(call), 1) do
+      {:ok, claim} ->
+        try do
+          # The module again, should its compiled form be gone, waited for
+          # within what is left of the step's time by then.
+          again = fn -> module_again(lang, opts, less_time(context, call.called_at)) end
+          # After the waits for the body, a module compiled on a miss and
+          # room in the budget: the guest gets what they left.
+          context = less_time(context, call.called_at)
+          limits = limits(opts, context, call.body_bytes)
+          started = System.monotonic_time(:microsecond)
+          host = host(opts, context, limits, call)
+          # An enclosing language step's host time so far (this step runs
+          # inside one of its host calls) is its own: set aside and given
+          # back after this run.
+          outer_host_us = take_host_us()
+
+          {{result, stats, state}, host_us} =
+            try do
+              {Modules.call(call.module, again, call.export, call.frame, limits, host),
+               take_host_us()}
+            after
+              # By the run's first state: a runtime that raised lost its last.
+              HostCalls.close(host.state)
+              # Nothing of it stays in the process when the runtime raised.
+              take_host_us()
+              put_host_us(outer_host_us)
+            end
+
+          elapsed = System.monotonic_time(:microsecond) - started
+          note_guest_time(stats, elapsed, host_us)
+          settle.(result, state, %{limits: limits, stats: stats, elapsed: elapsed})
+        after
+          Host.release_held_bytes(claim)
+        end
+
+      {:error, kind, message} ->
+        claim_refused(kind, message, context)
+    end
+  end
+
+  # A body held beside the frame is claimed with it; a batch's text is in it.
+  defp claimed_body(%{body: nil}), do: 0
+  defp claimed_body(%{body_bytes: bytes}), do: bytes
+
+  @doc """
+  One batch of a Stream step (`PluginWasmFramework.RecordFilter`): `frame`
+  (`Frame.batch_request/1`) through the module's `alternera_records`, with
+  the step's time left as `context` gives it, a claim on the held-bytes
+  budget for as long as it runs and a memory limit by the frame's size.
+
+  `carried` is what the stream's earlier batches left: what they read from
+  secret stores, which a later failure must not quote, and how much they
+  logged. `{:ok, batch, run}` with the next `carried` in `run` and the
+  guest's memory and its limit, or the step's failure.
+  """
+  @spec batch(t(), map(), map(), iodata(), map()) ::
+          {:ok, Frame.batch(), %{carried: map(), memory: {non_neg_integer(), pos_integer()}}}
+          | {:error, atom() | String.t(), String.t()}
+  def batch(lang, opts, context, frame, carried) do
+    called_at = System.monotonic_time(:millisecond)
+
+    with {:ok, module, uses} <- module(lang, opts, context) do
+      call = %{
+        export: "alternera_records",
+        frame: frame,
+        body: nil,
+        body_bytes: IO.iodata_length(frame),
+        mode: :string,
+        called_at: called_at,
+        module: module,
+        uses: uses,
+        carried: carried
+      }
+
+      in_guest(lang, opts, context, call, &batch_settled(&1, lang, opts, context, &2, &3))
+    else
+      no_module -> not_run(no_module, lang, context)
+    end
+    |> batch_result()
+  end
+
+  # The reply is not claimed while it is read, as a whole body's is: its
+  # output goes on to the client as it is.
+  defp batch_settled({:ok, reply}, lang, opts, context, state, run) do
+    case Frame.decode_batch(reply) do
+      {:batch, batch} ->
+        carried = Map.take(state, [:marks, :logged, :dropped_logs])
+        memory = {run.stats.memory_bytes, run.limits.memory_bytes}
+        {:ok, batch, %{carried: carried, memory: memory}}
+
+      {:error, message} ->
+        unreadable(lang, context, message)
+
+      answer when answer == :allocation_refused or elem(answer, 0) not in [:returned, :nothing] ->
+        replied(answer, lang, opts, context, state, run)
+
+      _returned ->
+        unreadable(lang, context, "no batch")
+    end
+  end
+
+  defp batch_settled(failure, lang, opts, context, state, run),
+    do: settle(failure, lang, opts, context, state, run)
+
+  # A filter's failure has no more than a type and a message: the response
+  # is on its way, so there is no status to answer with.
+  defp batch_result({:error, type, message, _extra}), do: {:error, type, message}
+  defp batch_result(result), do: result
+
+  # A Stream script's env, without the variables and the steps' outputs when
+  # its source does not name them: it goes along with every batch.
+  defp stream_env(opts, context, view) do
+    unnamed = Enum.reject(["vars", "steps"], &String.contains?(opts.source, &1))
+    env = opts |> env(context, view, nil, :string) |> Map.drop(unnamed)
+
+    case Jason.encode(env) do
+      {:ok, json} ->
+        {:ok, json}
+
+      {:error, error} ->
+        {:error, :script_error,
+         "the exchange holds what JSON cannot: #{Exception.message(error)}"}
     end
   end
 
@@ -1300,7 +1524,7 @@ defmodule Alternera.PluginWasmFramework.Language do
     Frame.request(opts.source, env(opts, context, view, body, mode))
   end
 
-  defp host(opts, context, body, limits, mode, uses) do
+  defp host(opts, context, limits, call) do
     own = side(opts.direction)
 
     state =
@@ -1308,14 +1532,15 @@ defmodule Alternera.PluginWasmFramework.Language do
         access: store_access(context),
         tenant_vars: Map.get(context, :tenant_vars),
         calls: if(calls_pipeline?(opts), do: Calls.start(context)),
-        after_call: &after_call(&1, opts, context, mode),
-        bodies: %{request: nil, response: nil} |> Map.put(own, body),
+        after_call: &after_call(&1, opts, context, call.mode),
+        bodies: %{request: nil, response: nil} |> Map.put(own, call.body),
         own: own,
         max_value_bytes: limits.memory_bytes,
         deadline: System.monotonic_time(:millisecond) + limits.timeout_ms,
         context: context,
-        uses: uses
+        uses: call.uses
       )
+      |> struct!(call.carried)
 
     # Each host call is timed: it runs here, on the BEAM, so its work is in
     # the step's reductions and not in the guest's time outside them
@@ -1333,6 +1558,8 @@ defmodule Alternera.PluginWasmFramework.Language do
   # `pipeline`, so one that builds the name as it runs cannot reach them:
   # `inline?/1` promised by the source. A module the user uploaded has no
   # source to ask, and makes no promise.
+  # A Stream script calls none: it would for every element.
+  defp calls_pipeline?(%{stream: %{}}), do: false
   defp calls_pipeline?(%{step_module: step_module}) when step_module != nil, do: true
   defp calls_pipeline?(%{source: source}), do: names_pipeline?(source)
 
@@ -1534,16 +1761,20 @@ defmodule Alternera.PluginWasmFramework.Language do
   defp decode_settle(reply, lang, opts, context, state, run) do
     case Frame.decode_reply(reply) do
       {:error, message} ->
-        warn(lang, context, "answered what the proxy cannot read: #{message}")
-
-        {:error, :script_error,
-         "the #{lang.name} module answered what the proxy cannot read: #{message}"}
+        unreadable(lang, context, message)
 
       decoded ->
         decoded
         |> replied(lang, opts, context, state, run)
         |> with_memory(run)
     end
+  end
+
+  defp unreadable(lang, context, message) do
+    warn(lang, context, "answered what the proxy cannot read: #{message}")
+
+    {:error, :script_error,
+     "the #{lang.name} module answered what the proxy cannot read: #{message}"}
   end
 
   # A trap's message as the runtime words it, without its frame list.
@@ -1650,7 +1881,7 @@ defmodule Alternera.PluginWasmFramework.Language do
            "raise the step's Memory limit, or pick Body × so the limit grows with the body"}
 
         body ->
-          {"#{MemoryLimit.describe(body)}, #{div(run.limits.memory_bytes + 1_048_575, 1_048_576)} MiB on this body",
+          {"#{MemoryLimit.describe(body)}, #{div(run.limits.memory_bytes + 1_048_575, 1_048_576)} MiB on this #{if opts.stream, do: "part of the body", else: "body"}",
            "raise the step's Memory limit"}
       end
 

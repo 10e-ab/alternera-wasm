@@ -564,6 +564,12 @@ A module may declare what it uses in a custom section named
 section, an allocator that sets the refusal flag, and the host calls as
 functions. It is not published.
 
+A language with a Stream mode also exports `alternera_records(ptr, len)
+-> i64`, one batch of a streamed array, and writes it on
+`c_src/alternera_records.h`, which has the frames, the splitter and the
+setup log (<<wasm-framework-stream>>). It is optional: a module without it
+is loaded as before.
+
 The package's test guest (`test/guest/test_guest.c`) is no interpreter:
 its source picks one fixed behaviour (return a text, read a body in
 7-byte pieces, make a host call, loop, allocate until refused, trap, set
@@ -594,7 +600,8 @@ or `answer` in an Implementation of own steps), `source` (at most
 its problems refusing the save with their lines, and not checked again
 by `load_step/2` when pipelines load; blank, the step skips), `target` or
 the To list `targets` (a body target is a whole body), `reads_body` and
-`memory_limit`, and for an uploaded module `module` and `bindings`.
+`memory_limit`, for a language with a Stream mode `mode`
+(<<wasm-framework-stream>>), and for an uploaded module `module` and `bindings`.
 `Language.settings_schema/1` declares them, and `init/2` and
 `load_step/2` check them against it with the SDK's
 `Settings.cast_schema/3`: the keys, types, ranges, the direction, the
@@ -662,6 +669,92 @@ not exported, which reads as no stores: a store the script alone writes
 may draw the "nothing writes it" warning, and a store rename does not
 reach a source. `tenant_vars_unseen?/1` is true for a step with a source,
 and `own_heap?/0` true, since the guest's memory is outside the BEAM's.
+
+[[wasm-framework-stream]]
+=== Stream mode
+
+A language whose `%Language{}` has `stream:` offers a third way to take the
+body: the script's `each` on every element of a JSON array as it arrives.
+Its plugin declares `streams: true` and answers `stream_hold/1` from
+`Language.stream_hold/1`, a reason for every step but a Stream one. Lua 5.4
+has it, JavaScript not yet.
+
+`mode` is `stream` or `full_body`, or absent for the source's own, `stream`
+when it defines `each`. `PluginWasmFramework.StreamScript` has the rules,
+which are Script's and in its words, so a script moves between the two: a
+source that does not fit its mode is refused, a Stream step writes the body
+it streams and nothing else, calls no pipeline and never has its side's
+whole body. What the rules need of the source (the top-level functions, the
+`stream` line, the bodies and a pipeline call it names) comes from the
+language's reader, `stream.reader`, which reads it out of the text when the
+step is saved and when it is loaded. Nothing of it waits for the module.
+
+`Language.call/4` answers `{:stream, [], {RecordFilter, state}, []}`, and
+the SDK feeds a held body to the same filter, so there is one path.
+
+==== A batch
+
+`PluginWasmFramework.RecordFilter` finds the array with the SDK's
+`JsonPathSeek` and then makes one ordinary guest call per piece of the body,
+a *batch* (`Language.batch/5`, the guest's `alternera_records`). The text
+not read yet goes in. The guest cuts the whole elements out of it, runs
+`each` on them and answers the output and how many bytes it read, and the
+filter keeps the rest for the next piece. Between two batches nothing is
+held outside the filter's state: no instance, no slot of the pool and no
+helper process, however slowly the client sends. An instance held per
+stream would keep the script's variables, but a hundred slow uploads would
+then hold a hundred guests and every slot with them.
+
+A batch is a call like any other. It has its claim on the held-bytes budget,
+its memory limit, the step's time and a helper of the pool, and an instance
+of the step may be used again for the next (<<wasm-framework-kept>>). A helper
+that dies takes one batch with it, and the step fails with `script_error`.
+Nothing is tried again: `each` may have written to a store, and the output
+of the batches before it is on its way. A stream that ends early, as when the
+client goes, leaves nothing to free, so the filter has no `abort/2`.
+
+==== The setup log
+
+Every batch starts from a clean instance and runs the script's top level and
+`head` again. For the script to be in the same state each time, the first
+batch logs what they read from outside (the clock, random bytes and each host
+call's answer) and the later ones read it back in order, without asking the
+host. So a store write at the top level happens once, and an id made there is
+one id for the whole body. An entry has a hash of what was asked. A setup that
+asks for something else, or for less or more than the first time (one that
+builds a key from a table's address, say), is a `script_error`, never a
+second write or a fresh value.
+
+The log goes along with every batch, and so do the env and, for a script with
+`head`, the keys before the array. `vars` and `steps` are left out of a
+Stream script's env when its source does not name them. Together the three
+are at most 1 MiB (`RecordFilter.max_setup_bytes/0`, and the guest's
+`ALTERNERA_SETUP_LOG_MAX` for the log alone), and a script over it fails with
+an error that says what took the room.
+
+What `each` changes outside itself is gone with its batch. The user guide
+says so, and `tail` gets the counts.
+
+==== What a batch costs
+
+Three things would make a batch's fixed part, 30 to 45 µs for Lua 5.4 on Apple
+silicon, or its text add up:
+
+* A large element is cut in every batch until it is whole, and would be read
+  from its start each time. After a batch that read no element of more than
+  64 KiB, the filter waits until its text has doubled, or has come to 16 MiB,
+  so a large element is read at most about twice over. Elements behind a large one
+  wait with it. An element over 16 MiB is `malformed_body`.
+* A body in tiny pieces (an HTTP/2 client may send a byte a frame) would be a
+  batch for each. A piece without a comma or a closing bracket can end no
+  element and only joins the text. A batch that read nothing of a shorter text
+  is followed by one with the next piece that can, and after two or more in a
+  row once 2, 4, 8 and so on bytes more have come.
+* A large setup would be sent and run again for a small piece. When it is
+  over 64 KiB, the filter waits for as much text as the setup is long.
+
+A piece longer than 64 KiB is cut, so a batch needs the same memory whatever
+sizes the body arrives in.
 
 [[wasm-framework-inline]]
 === A step without a task
@@ -791,7 +884,13 @@ Under the Configuration toggle (`Plugin.Editor.section_toggle/1`) come,
 in order:
 
 * *Body*, Full body or Head only, the `reads_body` setting, stored only
-  as `false`;
+  as `false`, and Stream between them for a language that has it, the
+  `mode` setting. All three are one event, `set_mode`. A source that does not
+  fit the mode picked is replaced by that mode's starter, and the button asks
+  first (`data-confirm`) unless the source is a starter. In Stream the To
+  list is disabled, and under the source stands what becomes of each part of
+  the body, from `StreamScript.read/3`, with a warning when the exchange the
+  step is edited against has no array at the path;
 * *Memory limit*, Flat or Body × with its number beside it (MiB, or a
   multiple of the body), the `memory_limit` setting, dropped while it is
   Flat 4 MiB (`MemoryLimit.default/0`). Body × starts at the
@@ -831,7 +930,7 @@ there are any and from both checks otherwise, go to the textarea as
 each line (`"[]"` clears the marks).
 
 The editor sends the pipeline editor only the framework's keys
-(`direction`, `source`, `target` or `targets`, `reads_body`,
+(`direction`, `source`, `target` or `targets`, `reads_body`, `mode`,
 `memory_limit`, and a step module's `module` and `bindings`), and only
 when they changed. A read-only editor refuses every event and logs it.
 

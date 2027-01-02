@@ -14,10 +14,11 @@ defmodule Alternera.Plugins.Lua54DocsParityTest do
   @external_resource @table
   @column 3
 
-  # Words in backquotes that are values, error types, syntax or the
-  # caught error, not names the guest holds; `res` and `err` are empty on
-  # the request step this runs.
-  @not_names ~w(null nil undefined true false try catch res err script_error invalid_result if_absent)
+  # Words in backquotes that are values, error types, syntax, the caught
+  # error or functions the script itself defines (`each`), not names the
+  # guest holds; `res` and `err` are empty on the request step this runs.
+  @not_names ~w(null nil undefined true false try catch res err script_error invalid_result
+                if_absent each head tail)
 
   defp names(row) do
     ~r/`([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)`/

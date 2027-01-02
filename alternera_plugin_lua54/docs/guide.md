@@ -17,15 +17,26 @@ json.encode writes them as script does. pcall catches fail and store
 errors, as a table with type and message. There is no resources.*
 (no resource lookups), no req.json or res.json (decode the body with
 json.decode), no req.allowed_methods, no os (os.date, os.time),
-random.seed, xml, or record mode (each, stream).
+random.seed or xml.
 fail takes a type of a-z 0-9 _ - and a status of 100 to 599 or nil,
 else the step fails script_error. The framework's docs/languages.md sets
 this API beside JavaScript's, row by row.
+
+"mode" is "full_body" or "stream" (absent, the source's: stream when it
+defines each). In stream the script defines each(item), called per element
+of a JSON array as the body arrives, and may have one line with literal
+values, stream { from = "$.data.rows", as = "lines", omit_nulls =
+"objects", omit_empty = true }, and for an array inside the body head(h)
+and tail(t, stats, h), all as script's. The script starts again with every
+part of the body: nothing each changes outside itself lasts (count with
+tail's stats), the top level and head read the same values each time, and
+what they read is at most 1 MiB. No req.body/res.body, no pipeline.call,
+no "targets", no "reads_body" in stream.
 
 "reads_body" (default true) holds the body; false runs on the head and
 req.body/res.body are nil. "memory_limit" is {"mode": "flat", "mib": 4}
 (the default, a JSON body up to about 300 KB) or {"mode": "body",
 "factor": 12} for larger or varying bodies. A syntax error refuses the
 save with its line. Prefer script unless the user asks for Lua 5.4 or
-needs goto or Lua 5.4's number text: script streams large arrays, has
-xml and dates, and costs less per call.
+needs goto or Lua 5.4's number text: script has
+xml (streamed too) and dates.

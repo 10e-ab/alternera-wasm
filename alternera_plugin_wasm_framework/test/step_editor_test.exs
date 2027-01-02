@@ -12,6 +12,7 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
   alias Alternera.Plugin.SettingError
   alias Alternera.PluginWasmFramework.MemoryLimit
   alias Alternera.PluginWasmFramework.StepEditor
+  alias Alternera.PluginWasmFramework.StreamReader
   alias Alternera.PluginWasmFramework.TestLanguage
   alias Alternera.PluginWasmFramework.TestModuleLanguage
   alias Alternera.PluginWasmFramework.Uses
@@ -85,6 +86,140 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
 
   @request %{"direction" => "request", "source" => "body request"}
 
+  # The test language with a Stream mode, whose scripts are `each FROM`.
+  defp stream_language do
+    %{
+      TestLanguage.language()
+      | stream: %{
+          reader: &StreamReader.read/1,
+          starter: %{request: "each $", response: "each $ response"}
+        }
+    }
+  end
+
+  defp stream_event(settings, mode) do
+    {:noreply, socket} =
+      StepEditor.handle_event(
+        stream_language(),
+        "set_mode",
+        %{"mode" => mode},
+        socket(settings, %{json_paths: %{}})
+      )
+
+    socket.assigns.settings
+  end
+
+  describe "a language with a Stream mode" do
+    test "has the three choices, and one without it two" do
+      html = render_lang(stream_language(), @request)
+      assert html =~ ~s(id="p-mode-full_body" role="radio" aria-checked="true")
+      assert html =~ ~s(id="p-mode-stream" role="radio" aria-checked="false")
+      assert html =~ ~s(id="p-mode-head_only" role="radio" aria-checked="false")
+      refute html =~ "p-records"
+      refute render_with(@request) =~ "p-mode-stream"
+    end
+
+    test "Stream says what it does, greys the To list and shows the body's way" do
+      html = render_lang(stream_language(), %{@request | "source" => "each $.data.rows"})
+      assert html =~ ~s(id="p-mode-stream" role="radio" aria-checked="true")
+      assert html =~ "the body is never held whole"
+      assert html =~ "A stream always writes the body it streams."
+      assert html =~ ~r/<fieldset id="p-targets-fieldset" disabled/
+      assert html =~ "The keys before $.data.rows"
+      assert html =~ "left out (no head)"
+      assert html =~ "Each element of $.data.rows, sent as rows"
+      assert html =~ "the part of the body each call gets" or html =~ "At most"
+
+      html = render_lang(stream_language(), %{@request | "source" => "each $"})
+      assert html =~ "Each element of the body&#39;s JSON array"
+    end
+
+    test "a path the recorded body does not have is said" do
+      settings = %{@request | "source" => "each $.data.rows"}
+
+      render = fn paths ->
+        {:ok, socket} =
+          StepEditor.update(
+            stream_language(),
+            %{
+              id: "language",
+              prefix: @prefix,
+              node_key: "n1",
+              settings: settings,
+              json_paths: %{request: paths},
+              input_as_recorded?: true
+            },
+            %Phoenix.LiveView.Socket{endpoint: Endpoint}
+          )
+
+        socket.assigns
+        |> Map.put(:myself, %Phoenix.LiveComponent.CID{cid: 1})
+        |> then(&StepEditor.render(stream_language(), &1))
+        |> rendered_to_string()
+      end
+
+      assert render.(["$.data.row"]) =~ "p-missing-array"
+      refute render.(["$.data.rows"]) =~ "p-missing-array"
+      refute render.([]) =~ "p-missing-array"
+    end
+
+    test "a pick replaces a source that does not fit, and asks first when it is the user's" do
+      assert stream_event(@request, "stream") == %{
+               "direction" => "request",
+               "source" => "each $",
+               "mode" => "stream"
+             }
+
+      own = %{@request | "source" => "return mine"}
+      html = render_lang(stream_language(), own)
+      assert html =~ "Switching to Stream replaces your script with a generated one. Continue?"
+      refute render_lang(stream_language(), @request) =~ "Switching to"
+
+      stream = %{"direction" => "request", "source" => "each $.mine", "mode" => "stream"}
+
+      assert stream_event(stream, "full_body")["source"] ==
+               TestLanguage.language().starter.request
+
+      html = render_lang(stream_language(), stream)
+      assert html =~ "Switching to Full body replaces"
+      assert html =~ "Switching to Head only replaces"
+    end
+
+    test "a pick keeps a source that fits, and what the other modes set goes" do
+      settings = %{
+        "direction" => "request",
+        "source" => "each $.rows",
+        "mode" => "full_body",
+        "reads_body" => false,
+        "target" => %{"in" => "vars", "name" => "x"}
+      }
+
+      assert stream_event(settings, "stream") == %{
+               "direction" => "request",
+               "source" => "each $.rows",
+               "mode" => "stream"
+             }
+
+      assert stream_event(%{@request | "source" => ""}, "head_only") == %{
+               "direction" => "request",
+               "source" => "",
+               "mode" => "full_body",
+               "reads_body" => false
+             }
+    end
+
+    test "what the stream line is refused for stands under the source" do
+      html =
+        render_lang(
+          stream_language(),
+          Map.merge(@request, %{"source" => "return x", "mode" => "stream"})
+        )
+
+      assert html =~ ~s(id="p-check")
+      assert html =~ "defines no function each"
+    end
+  end
+
   describe "render" do
     test "the default view: Full body, Flat at the node's ceiling, the language" do
       html = render_with(@request)
@@ -93,8 +228,8 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
       assert html =~ ~s(id="p-help-section")
       assert html =~ "on the request."
       assert html =~ ~s(id="p-code-toggle")
-      assert html =~ ~s(id="p-reads-body-true" role="radio" aria-checked="true")
-      assert html =~ ~s(id="p-reads-body-false" role="radio" aria-checked="false")
+      assert html =~ ~s(id="p-mode-full_body" role="radio" aria-checked="true")
+      assert html =~ ~s(id="p-mode-head_only" role="radio" aria-checked="false")
       assert html =~ "Holds the body:"
       assert html =~ ~s(id="p-memory-mode-flat" role="radio" aria-checked="true")
       assert html =~ ~s(id="p-memory-mib")
@@ -118,7 +253,7 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
     test "Head only disables Body × and says why" do
       html = render_with(Map.put(@request, "reads_body", false))
 
-      assert html =~ ~s(id="p-reads-body-false" role="radio" aria-checked="true")
+      assert html =~ ~s(id="p-mode-head_only" role="radio" aria-checked="true")
       assert html =~ "Head only:"
       assert [button] = Regex.run(~r/<button[^>]*id="p-memory-mode-body"[^>]*>/, html)
       assert button =~ "disabled"
@@ -204,7 +339,7 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
       settings = Map.put(@request, "memory_limit", %{"mode" => "body", "factor" => 8})
 
       assert {:noreply, socket} =
-               event(settings, "set_reads_body", %{"reads_body" => "false"})
+               event(settings, "set_mode", %{"mode" => "head_only"})
 
       assert socket.assigns.settings == Map.put(@request, "reads_body", false)
       assert reported() == Map.put(@request, "reads_body", false)
@@ -212,7 +347,7 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
 
     test "Full body drops the key" do
       {:noreply, socket} =
-        event(Map.put(@request, "reads_body", false), "set_reads_body", %{"reads_body" => "true"})
+        event(Map.put(@request, "reads_body", false), "set_mode", %{"mode" => "full_body"})
 
       assert socket.assigns.settings == @request
     end
@@ -274,12 +409,12 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
 
     test "only the framework's keys go back, and nothing when nothing changed" do
       settings = Map.merge(@request, %{"direction" => "answer", "stray" => 1})
-      {:noreply, _socket} = event(settings, "set_reads_body", %{"reads_body" => "false"})
+      {:noreply, _socket} = event(settings, "set_mode", %{"mode" => "head_only"})
 
       assert reported() ==
                %{"direction" => "answer", "source" => "body request", "reads_body" => false}
 
-      {:noreply, _socket} = event(@request, "set_reads_body", %{"reads_body" => "true"})
+      {:noreply, _socket} = event(@request, "set_mode", %{"mode" => "full_body"})
       assert reported() == nil
     end
 
@@ -293,7 +428,7 @@ defmodule Alternera.PluginWasmFramework.StepEditorTest do
 
     test "a read-only editor refuses every event" do
       for {name, params} <- [
-            {"set_reads_body", %{"reads_body" => "false"}},
+            {"set_mode", %{"mode" => "head_only"}},
             {"set_memory_mode", %{"mode" => "body"}},
             {"add_named", %{}}
           ] do

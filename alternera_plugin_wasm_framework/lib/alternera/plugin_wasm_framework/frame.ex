@@ -10,6 +10,10 @@ defmodule Alternera.PluginWasmFramework.Frame do
     * The **reply frame** it answers: a status byte, a flags byte and four
       fields, `a`, `b`, `c` and `outputs` (`decode_reply/1`), whose
       meaning depends on the status.
+    * The **batch frame** `alternera_records` gets, a few elements of a
+      streamed body's array at a time (`batch_request/1`,
+      `c_src/alternera_records.h`), and the reply it answers, a reply frame
+      of a status of its own (`decode_batch/1`).
     * A **host call's answer**: `0` and the operation's JSON answer, or `1`
       and two fields, the error's type and its message
       (the runtime writes it from what the host function gave).
@@ -28,9 +32,15 @@ defmodule Alternera.PluginWasmFramework.Frame do
   @allocation_refused 4
   @invalid_result 5
   @host_error 6
+  @batch 7
 
   @value_json 1
   @has_content_type 2
+
+  @array_closed 1
+  @not_an_array 2
+  @not_an_element 4
+  @phases %{head: 0, each: 1, tail: 2, tail_alone: 3}
 
   # A host call's operation name and argument, at most: both runtimes
   # refuse a larger one in the guest, before a byte of it reaches the
@@ -102,6 +112,81 @@ defmodule Alternera.PluginWasmFramework.Frame do
 
       {:error, error} ->
         {:error, "the exchange holds what JSON cannot: #{Exception.message(error)}"}
+    end
+  end
+
+  @typedoc """
+  A batch's answer: its `output`, the setup `log` when it recorded one
+  (empty otherwise), how many bytes of the text it `read`, how many
+  `records` those held and how many of them the script left out
+  (`dropped`), whether the array's end was among them (`closed?`), and
+  what was wrong with the text, if anything (`problem`).
+  """
+  @type batch :: %{
+          output: binary(),
+          log: binary(),
+          read: non_neg_integer(),
+          records: non_neg_integer(),
+          dropped: non_neg_integer(),
+          closed?: boolean(),
+          problem: nil | :array | :element
+        }
+
+  @doc """
+  The request frame of one batch of a Stream script (`alternera_records`).
+  `log` nil records the setup log; `head`, `tail` and `stats` are JSON
+  text, empty for none.
+  """
+  @spec batch_request(%{
+          source: String.t(),
+          env: iodata(),
+          log: binary() | nil,
+          head: iodata(),
+          tail: iodata(),
+          stats: iodata(),
+          phase: :head | :each | :tail | :tail_alone,
+          started?: boolean(),
+          text: iodata()
+        }) :: iodata()
+  def batch_request(batch) do
+    fields = [batch.source, batch.env, batch.log || "", batch.head, batch.tail, batch.stats]
+    flags = <<Map.fetch!(@phases, batch.phase), flag(batch.started?), flag(batch.log != nil)>>
+    [Enum.map(fields, &sized/1), flags, batch.text]
+  end
+
+  defp flag(true), do: 1
+  defp flag(false), do: 0
+
+  defp sized(data), do: [<<IO.iodata_length(data)::little-32>>, data]
+
+  @doc "A batch's reply read back: `{:batch, batch}`, or what `decode_reply/1` reads."
+  @spec decode_batch(binary()) :: {:batch, batch()} | reply() | {:error, String.t()}
+  def decode_batch(<<@batch, flags, rest::binary>>) do
+    with {:ok, [output, log, <<read::little-32, records::little-32, dropped::little-32>>, <<>>]} <-
+           fields(rest, 4, []) do
+      {:batch,
+       %{
+         output: output,
+         log: log,
+         read: read,
+         records: records,
+         dropped: dropped,
+         closed?: Bitwise.band(flags, @array_closed) != 0,
+         problem: problem(flags)
+       }}
+    else
+      {:ok, _fields} -> {:error, "the guest's batch reply has no counts"}
+      {:error, _why} = error -> error
+    end
+  end
+
+  def decode_batch(reply), do: decode_reply(reply)
+
+  defp problem(flags) do
+    cond do
+      Bitwise.band(flags, @not_an_array) != 0 -> :array
+      Bitwise.band(flags, @not_an_element) != 0 -> :element
+      true -> nil
     end
   end
 

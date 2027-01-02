@@ -18,6 +18,7 @@ a thing the language does not have.
 | Named values for the To rows | `outputs`, an object; anything else is `invalid_result` | `outputs`, a table of names; anything else is `invalid_result` |
 | The body | `req.body`, read on first use; `null` on a head-only step | `req.body`, read on first use; `nil` on a head-only step |
 | A body with its content type | return `{ body, contentType }` | return `body, content_type` |
+| Stream an array's elements as the body arrives | - | `each`, `head`, `tail` and a `stream` line, in Stream mode |
 | Leave the target as it was | return nothing, `undefined` or `null` | return nothing or `nil` |
 | JSON | `JSON.parse`, `JSON.stringify` | `json.decode`, `json.encode` |
 | JSON null | `null` | `json.null` |

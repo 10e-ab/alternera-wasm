@@ -21,14 +21,16 @@ defmodule Alternera.Plugins.Lua54 do
     run_in_task: true,
     inline: true,
     body_handles: true,
+    streams: true,
     name: "Lua 5.4",
     description:
-      "Runs a Lua 5.4 script with Script's API on the body as a string and sends on the string it returns: for a change Transform's actions cannot express, on JSON or any other body. It can also set named values in its outputs table, each written where its To row says."
+      "Runs a Lua 5.4 script with Script's API on the body as a string and sends on the string it returns: for a change Transform's actions cannot express, on JSON or any other body. It can also set named values in its outputs table, each written where its To row says. In Stream mode its function each gets the elements of a JSON array of the body as they arrive, so a large body is never held whole."
 
   @behaviour Alternera.Plugin.Provisional.Analysis
   @behaviour Alternera.Plugin.Provisional.Editing
 
   alias Alternera.Plugins.Lua54.Editor
+  alias Alternera.Plugins.Lua54.Source
   alias Alternera.PluginWasmFramework.Language
 
   @starter_request """
@@ -42,6 +44,23 @@ defmodule Alternera.Plugins.Lua54 do
   -- returning nothing leaves it as it was.
   return res.body
   """
+
+  # What a step starts with when it is switched to Stream: Script's own.
+  stream_starter = fn base ->
+    """
+    stream { from = "$", omit_nulls = "none", omit_empty = false }
+
+    -- Streams the array at from ($ is the body itself; $.items for one
+    -- inside it): never held whole. each(item) gets every element as it
+    -- arrives, decoded, and returns its replacement, encoded for you; nil
+    -- leaves the element out. #{base}.body is not available in a stream.
+    function each(item)
+      return item
+    end
+    """
+  end
+
+  @stream_starter %{request: stream_starter.("req"), response: stream_starter.("res")}
 
   @doc "Where the built module is, in this installation."
   @spec module_path() :: Path.t()
@@ -75,6 +94,7 @@ defmodule Alternera.Plugins.Lua54 do
       starter: %{request: @starter_request, response: @starter_response},
       editor: Editor,
       help: &Editor.help/1,
+      stream: %{reader: &Source.read/1, starter: @stream_starter},
       format_worker: "/assets/js/lua_format_worker.js",
       # Lua 5.4 measured about eleven times a JSON body it decodes and
       # encodes again field for field (the body, its tables, the result).
@@ -96,6 +116,10 @@ defmodule Alternera.Plugins.Lua54 do
 
   @impl true
   def call(inputs, opts, context), do: Language.call(language(), inputs, opts, context)
+
+  @doc "Why a step holds its body, nil for a Stream step (`Language.stream_hold/1`)."
+  @spec stream_hold(map()) :: String.t() | nil
+  def stream_hold(opts), do: Language.stream_hold(opts)
 
   @doc "Whether a step keeps the promise of `inline:` (`Language.inline?/1`)."
   @spec inline?(map()) :: boolean()
@@ -130,4 +154,7 @@ defmodule Alternera.Plugins.Lua54 do
 
   @impl Alternera.Plugin.Provisional.Editing
   def configuration_toggle?, do: true
+
+  @impl Alternera.Plugin.Provisional.Editing
+  def chooses_streaming?, do: true
 end
